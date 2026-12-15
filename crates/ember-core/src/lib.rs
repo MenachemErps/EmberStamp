@@ -32,6 +32,11 @@
 //! built rather than how much there is (so a faint dot-matrix stamp, or one beside a red sleeve, is
 //! still proposed) and has the trained reader read each. It can only add a "check", never an "ok".
 //!
+//! [`enhance`] is the OPTIONAL brightened read (off by default, `EngineOptions::enhance`): when it is on,
+//! a box the steps above could not give a date for is read once more from a brightened copy, and what it
+//! finds always waits for the user to check it (`analyze_image_ex` / `read_marked_ex` also say when that
+//! happened). With it off, nothing differs from before.
+//!
 //! `analyze_image`, `analyze_path` and `read_marked` below are [`boost`]'s; `engine::analyze_image` is
 //! the plain search under them, and [`spot`] the spot-aware one in between. [`diag`] collects a
 //! plain-language trace of what they did, for the app's log, when the app turns it on.
@@ -41,6 +46,7 @@ pub mod date_parse;
 pub mod diag;
 pub mod dots;
 pub mod engine;
+pub mod enhance;
 pub mod exif;
 pub mod export;
 pub mod finder;
@@ -53,6 +59,6 @@ pub mod spot;
 pub mod stamp_map;
 pub mod stampnet;
 
-pub use boost::{analyze_image, analyze_path, read_marked};
+pub use boost::{analyze_image, analyze_image_ex, analyze_path, read_marked, read_marked_ex};
 pub use engine::{load_rgb, outward_rotation, read_area, upright_crop, view_enhance};
 pub use model::*;

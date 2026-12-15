@@ -469,6 +469,12 @@ export class SettingsPage extends LitElement {
               <md-select-option value="ymd"><div slot="headline">Year Month Day</div></md-select-option>
             </md-outlined-select>
           </div>
+          ${this.toggle(
+            "Try a brightened read when a stamp can't be read",
+            "For faint dotted stamps on busy backgrounds. Only runs on photos the normal read couldn't finish, a date found this way always waits in Review for you to check, and it makes reading a little slower for those photos.",
+            (e.enhance ?? "off") === "fallback",
+            (v) => this.engine({ enhance: v ? "fallback" : "off" }),
+          )}
           <div class="opt">
             <div class="text"><div class="body-large">Years the photos can be from</div><div class="body-medium muted">Two-digit years are placed in this range.</div></div>
             <div class="years">

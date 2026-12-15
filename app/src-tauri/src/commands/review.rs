@@ -2,7 +2,7 @@ use super::blocking;
 use crate::services::ai::{self, orient};
 use crate::services::{decide, logger, marks, preview, training};
 use crate::state::{AppState, DateSource, PhotoRecord, ReviewStatus, RotationSource};
-use ember_core::{layout, read_marked, upright_crop, view_enhance, Corner, Rect, SearchWindow, Status};
+use ember_core::{layout, read_marked_ex, upright_crop, view_enhance, Corner, Rect, SearchWindow, Status};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::path::Path;
@@ -139,10 +139,15 @@ fn apply_area_reading(
     // The way the stamp is printed: facing outward from the nearest edge of the print.
     let turn = rotation.unwrap_or_else(|| ember_core::outward_rotation(print, rect));
     let started = std::time::Instant::now();
-    let reading = read_marked(&img, rect, rotation, &settings.engine);
-    // With the log on, the engine leaves notes on this worker thread. Nothing here writes them, and
-    // worker threads are reused, so without this they piled up for as long as the app ran.
-    let _ = ember_core::diag::take();
+    // `enhanced` is the brightened variant's name when the optional brightened read (off by default)
+    // found the date in this box; such a date always waits for a check.
+    let (reading, enhanced) = read_marked_ex(&img, rect, rotation, &settings.engine);
+    // The engine leaves notes on this worker thread, and worker threads are reused, so they must be taken
+    // every time (they used to pile up for as long as the app ran). With the log on, they are written.
+    let notes = ember_core::diag::take();
+    if logger::enabled(1) && !notes.is_empty() {
+        logger::write(1, &notes.join("\n"));
+    }
     if user_box {
         if let Ok(rec) = state.record(id) {
             marks::record_mark(&state.config_dir, &rec, print, rect, turn, reading.as_ref());
@@ -198,10 +203,12 @@ fn apply_area_reading(
             r.date = Some(d.clone());
             r.source = DateSource::Stamp;
             r.status = ReviewStatus::Check;
+            r.enhanced = enhanced.clone();
         } else if let Some(d) = &ai_date {
             r.date = Some(d.clone());
             r.source = DateSource::Ai;
             r.status = ReviewStatus::Check;
+            r.enhanced = None;
         }
     })?;
     // A new reading takes the photo out of "confirmed", so the training crop saved when it was
@@ -254,6 +261,69 @@ pub async fn read_corner(app: AppHandle, id: usize, index: usize) -> Result<Phot
         }
         .ok_or("that corner is not available")?;
         apply_area_reading(&app, id, win.rect, Some(win.rotation), false)
+    })
+    .await
+}
+
+/// Read a brightened copy of the stamp box now - an explicit action, so it works whatever the "brightened
+/// read" setting says. The box is the one you give (the one you last marked), else the photo's current
+/// best stamp box. A date it finds waits for you to check, like any other (never accepted on its own).
+#[tauri::command]
+pub async fn read_enhanced(app: AppHandle, id: usize, rect: Option<Rect>) -> Result<PhotoRecord, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.settings();
+        let rec = state.record(id)?;
+        let img = state.image(id)?;
+        let (stamp, turn) = match rect {
+            Some(r) => {
+                let r = r.clamp_to(img.width(), img.height());
+                (r, ember_core::outward_rotation(layout::print_rect(&img), r))
+            }
+            None => {
+                let b = rec
+                    .analysis
+                    .as_ref()
+                    .and_then(|a| a.best.as_ref())
+                    .ok_or("Mark the stamp first (M), then try the brightened read.")?;
+                (b.stamp, b.rotation)
+            }
+        };
+        let found = ember_core::enhance::read_box(&img, stamp, turn, &settings.engine);
+        let notes = ember_core::diag::take();
+        if logger::enabled(1) && !notes.is_empty() {
+            logger::write(1, &notes.join("\n"));
+        }
+        let Some((reading, variant)) = found else {
+            logger::note(1, || format!("brightened read on photo #{id}: no valid date in box {}", ember_core::diag::rect_text(stamp)));
+            return Err("The brightened copy gave no valid date for that box. Try marking the stamp more tightly (M).".into());
+        };
+        logger::note(1, || {
+            format!(
+                "brightened read on photo #{id} (asked for): {variant} {:?} -> {} (confidence {:.2}); it waits for you to check",
+                reading.text,
+                reading.date.as_deref().unwrap_or("no date"),
+                reading.confidence
+            )
+        });
+        let was_confirmed = rec.status == ReviewStatus::Confirmed;
+        let updated = state.update_record(id, |r| {
+            if let Some(a) = r.analysis.as_mut() {
+                a.candidates.insert(0, reading.clone());
+                a.candidates.truncate(MAX_CANDIDATES);
+                a.best = Some(reading.clone());
+                a.status = Status::Check;
+            }
+            r.date = reading.date.clone();
+            r.source = DateSource::Stamp;
+            r.status = ReviewStatus::Check;
+            r.enhanced = Some(variant.to_string());
+        })?;
+        // The photo is no longer "confirmed", so the crop saved when it was confirmed is taken out again.
+        if was_confirmed {
+            training::on_date_set(&app, &updated);
+        }
+        Ok(updated)
     })
     .await
 }

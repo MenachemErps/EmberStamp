@@ -63,6 +63,8 @@ export interface PhotoRecord {
   rotationBy: RotationSource;
   exportedTo: string | null;
   error: string | null;
+  /** The brightened variant's name when this photo's date came only from a brightened copy of the stamp. */
+  enhanced?: string | null;
 }
 
 export type DateOrder = "auto" | "mdy" | "dmy" | "ymd";
@@ -85,6 +87,9 @@ export interface StampSpot {
   samples: number;
 }
 
+/** The optional brightened read for faint stamps: off, or tried when the normal read can't finish. */
+export type EnhanceMode = "off" | "fallback";
+
 export interface EngineOptions {
   windowLength: number;
   windowDepth: number;
@@ -98,6 +103,7 @@ export interface EngineOptions {
   spotEffort: SpotEffort;
   /** Kept by the app in its own file; the settings screen never changes it by saving settings. */
   spots: StampSpot[];
+  enhance: EnhanceMode;
 }
 
 export type Naming = "keep" | "date_prefix";

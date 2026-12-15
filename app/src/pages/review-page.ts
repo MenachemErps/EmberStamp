@@ -318,6 +318,28 @@ export class ReviewPage extends LitElement {
     });
   }
 
+  /** Read a brightened copy of the stamp box: the box you last marked on this photo, else the current best
+   *  one. An explicit action, so it works even with the setting off. The result goes in the line under the
+   *  date (no pop-up over the photo) and always waits for you to check it. */
+  private async tryBrightened() {
+    const sel = store.selected;
+    if (!sel || this.busy) return;
+    const rect = this.lastMarked?.id === sel.id ? this.lastMarked.rect : undefined;
+    this.busy = "Trying a brightened read";
+    this.note = null;
+    try {
+      const rec = await api.readEnhanced(sel.id, rect);
+      store.upsert(rec);
+      if (store.selectedId === sel.id && rec.date) {
+        this.note = { text: `The brightened copy read ${pretty(rec.date)}. Check it against the photo, then Enter confirms.`, error: false };
+      }
+    } catch (err) {
+      if (store.selectedId === sel.id) this.note = { text: errorText(err), error: true };
+    } finally {
+      this.busy = null;
+    }
+  }
+
   /** Remember the box you last drew round a stamp as where this camera prints its date. */
   private async rememberSpot() {
     const m = this.lastMarked;
@@ -530,6 +552,8 @@ export class ReviewPage extends LitElement {
           <md-text-button ?disabled=${!!this.busy || this.lastMarked?.id !== sel.id} title="Use the box you just marked as where this camera prints its date (S)"
             @click=${() => this.rememberSpot()}><md-icon slot="icon">push_pin</md-icon>Remember spot</md-text-button>
           <md-text-button ?disabled=${!!this.busy} @click=${() => this.askAi()}><md-icon slot="icon">auto_awesome</md-icon>Ask AI</md-text-button>
+          <md-text-button ?disabled=${!!this.busy} title="Read a brightened copy of the stamp box - for faint stamps the normal read can't see"
+            @click=${() => void this.tryBrightened()}><md-icon slot="icon">light_mode</md-icon>Try brightened read</md-text-button>
           <span class="spacer"></span>
           <md-icon-button title="Auto-rotate (O) - from the date stamp, or the AI if a key is set" ?disabled=${!!this.busy}
             @click=${() => this.autoRotate()}><md-icon>screen_rotation</md-icon></md-icon-button>
@@ -545,6 +569,9 @@ export class ReviewPage extends LitElement {
             ${this.busy ? html`<span class="busy body-small muted"><md-circular-progress indeterminate></md-circular-progress>${this.busy}…</span>` : nothing}
           </div>
           <div class="big-date">${pretty(sel.date)}</div>
+          ${sel.enhanced && sel.status === "check"
+            ? html`<div class="note" role="status">Read from a brightened copy (${sel.enhanced}) - check it against the photo.</div>`
+            : nothing}
           ${note ? html`<div class="note ${note.error ? "error" : ""}" role="status">${note.text}</div>` : nothing}
           ${sel.error ? html`<div class="body-medium" style="color:var(--md-sys-color-error)">${sel.error}</div>` : nothing}
           <md-outlined-text-field label="Date" placeholder=${store.settings?.engine.dateOrder === "dmy" ? "1998-07-15 or 15 7 98" : "1998-07-15 or 7 15 98"} .value=${this.draft}

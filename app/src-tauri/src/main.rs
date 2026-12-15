@@ -44,6 +44,7 @@ fn main() {
             commands::review::stamp_views,
             commands::review::read_area,
             commands::review::read_corner,
+            commands::review::read_enhanced,
             commands::review::ai_read,
             commands::review::set_date,
             commands::review::confirm,
