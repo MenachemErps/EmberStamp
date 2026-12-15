@@ -1,7 +1,8 @@
 import { LitElement, css, html, nothing } from "lit";
-import { api } from "../services/api";
+import { api, errorText } from "../services/api";
+import { revokeUrl, toBlobUrl } from "../services/blobs";
 import { normalizeDate, pretty } from "../services/dates";
-import type { PhotoRecord, Preview, Rect, StampViews } from "../services/types";
+import type { CropView, PhotoRecord, Preview, Rect, StampViews } from "../services/types";
 import { store } from "../state/store";
 import { layout, typescale } from "../theme/shared-styles";
 
@@ -13,6 +14,10 @@ const FILTERS: Array<{ id: Filter; label: string; icon: string }> = [
   { id: "dated", label: "Dated", icon: "event_available" },
   { id: "none", label: "No date", icon: "event_busy" },
 ];
+
+/** Wait this long after you move to a photo before loading its pictures, so holding an arrow key does
+ * not queue a full-size decode for every photo it passes. */
+const LOAD_DELAY_MS = 120;
 
 function matches(r: PhotoRecord, f: Filter): boolean {
   switch (f) {
@@ -27,6 +32,9 @@ function matches(r: PhotoRecord, f: Filter): boolean {
   }
 }
 
+/** A line under the date: what your box read, or why it could not. Never covers the photo. */
+interface Note { text: string; error: boolean }
+
 /** List-detail review: every photo, the stamp enlarged, and quick ways to fix a date. */
 export class ReviewPage extends LitElement {
   static properties = {
@@ -37,6 +45,7 @@ export class ReviewPage extends LitElement {
     busy: { state: true },
     draft: { state: true },
     lastMarked: { state: true },
+    note: { state: true },
   };
   declare filter: Filter;
   declare preview: Preview | null;
@@ -46,11 +55,16 @@ export class ReviewPage extends LitElement {
   declare draft: string;
   /** The box you last drew round a stamp (so it can be remembered as this camera's spot). */
   declare lastMarked: { id: number; rect: Rect } | null;
+  declare note: Note | null;
 
   private unsub?: () => void;
   private loadedId: number | null = null;
   private loadedKey = "";
   private token = 0;
+  private loadTimer = 0;
+  /** The blob: URLs on screen now, released when they are replaced. */
+  private previewUrl: string | null = null;
+  private viewUrls: string[] = [];
   private keyHandler = (e: KeyboardEvent) => this.onKey(e);
 
   constructor() {
@@ -62,6 +76,7 @@ export class ReviewPage extends LitElement {
     this.busy = null;
     this.draft = "";
     this.lastMarked = null;
+    this.note = null;
   }
 
   connectedCallback() {
@@ -75,6 +90,16 @@ export class ReviewPage extends LitElement {
   disconnectedCallback() {
     this.unsub?.();
     window.removeEventListener("keydown", this.keyHandler);
+    window.clearTimeout(this.loadTimer);
+    this.token++;
+    revokeUrl(this.previewUrl);
+    this.viewUrls.forEach(revokeUrl);
+    this.previewUrl = null;
+    this.viewUrls = [];
+    this.preview = null;
+    this.views = null;
+    // Coming back must load the pictures again.
+    this.loadedId = null;
     super.disconnectedCallback();
   }
 
@@ -84,11 +109,13 @@ export class ReviewPage extends LitElement {
 
   /** Keep the selection valid and load pictures when the photo (or its reading) changes. */
   private sync() {
-    const list = this.list;
     let sel = store.selected;
-    if (!sel && list.length) {
-      store.selectedId = list[0].id;
-      sel = list[0];
+    if (!sel) {
+      const first = store.records.find((r) => r && matches(r, this.filter));
+      if (first) {
+        store.selectedId = first.id;
+        sel = first;
+      }
     }
     if (sel) {
       const key = `${sel.id}|${sel.analysis?.best?.stamp?.x ?? "-"}|${sel.analysis?.best?.text ?? ""}|${sel.status}`;
@@ -96,7 +123,8 @@ export class ReviewPage extends LitElement {
         this.loadedId = sel.id;
         this.loadedKey = key;
         this.draft = sel.date ?? "";
-        void this.load(sel.id, true);
+        this.note = null;
+        this.queueLoad(sel.id);
       } else if (key !== this.loadedKey) {
         this.loadedKey = key;
         this.draft = sel.date ?? "";
@@ -106,17 +134,46 @@ export class ReviewPage extends LitElement {
     this.requestUpdate();
   }
 
+  /** Release pictures once whatever showed them has been redrawn without them. */
+  private retire(urls: Array<string | null>) {
+    const list = urls.filter((u): u is string => !!u);
+    if (list.length) void this.updateComplete.then(() => list.forEach(revokeUrl));
+  }
+
+  /** A new photo: drop the old pictures now, load the new ones once you stop moving. */
+  private queueLoad(id: number) {
+    window.clearTimeout(this.loadTimer);
+    this.token++;
+    this.retire([this.previewUrl, ...this.viewUrls]);
+    this.previewUrl = null;
+    this.viewUrls = [];
+    this.preview = null;
+    this.views = null;
+    this.loadTimer = window.setTimeout(() => void this.load(id, true), LOAD_DELAY_MS);
+  }
+
   private async load(id: number, withPreview: boolean) {
     const t = ++this.token;
-    if (withPreview) {
-      this.preview = null;
-      this.views = null;
-    }
     try {
-      const [pv, vw] = await Promise.all([withPreview ? api.photoPreview(id, 1800) : Promise.resolve(this.preview), api.stampViews(id)]);
+      const [pv, vw] = await Promise.all([withPreview ? api.photoPreview(id, 1800) : Promise.resolve(null), api.stampViews(id)]);
       if (t !== this.token) return;
-      this.preview = pv;
-      this.views = vw;
+      if (pv) {
+        const old = this.previewUrl;
+        this.previewUrl = toBlobUrl(pv.dataUrl);
+        this.preview = { ...pv, dataUrl: this.previewUrl };
+        this.retire([old]);
+      }
+      const urls: string[] = [];
+      const own = (c: CropView): CropView => {
+        const url = toBlobUrl(c.dataUrl);
+        urls.push(url);
+        return { ...c, dataUrl: url };
+      };
+      const views: StampViews = { stamp: vw.stamp ? own(vw.stamp) : null, corners: vw.corners.map(own) };
+      const oldViews = this.viewUrls;
+      this.viewUrls = urls;
+      this.views = views;
+      this.retire(oldViews);
     } catch (e) {
       if (t === this.token) store.fail(e);
     }
@@ -177,15 +234,20 @@ export class ReviewPage extends LitElement {
     if (this.busy) return;
     const sel = store.selected;
     if (!sel) return;
-    const prev = [...store.records].filter((r) => r && r.id < sel.id && r.date).pop();
+    let prev: PhotoRecord | null = null;
+    for (let i = sel.id - 1; i >= 0 && !prev; i--) {
+      const r = store.records[i];
+      if (r && r.date) prev = r;
+    }
     if (!prev?.date) return store.toast("No earlier photo has a date yet");
     const d = prev.date;
+    const from = prev.name;
     return this.act(
       "Saving",
       async () => {
         const rec = await api.setDate(sel.id, d);
         // It moves straight on, so say what was used - you never see this photo's date otherwise.
-        store.toast(`${sel.name}: ${pretty(d)} (same as ${prev.name})`);
+        store.toast(`${sel.name}: ${pretty(d)} (same as ${from})`);
         return rec;
       },
       true,
@@ -237,35 +299,46 @@ export class ReviewPage extends LitElement {
   /** Remember the box you last drew round a stamp as where this camera prints its date. */
   private async rememberSpot() {
     const m = this.lastMarked;
-    if (!m) return store.toast("Mark the stamp first (M), then press S to remember where it is");
+    if (!m) {
+      this.note = { text: "Mark the stamp first (M), then press S to remember where it is.", error: true };
+      return;
+    }
     if (this.busy) return;
     this.busy = "Remembering the spot";
     try {
       const r = await api.rememberSpot(m.id, m.rect);
       store.applySettings(r.settings);
-      store.toast(r.message);
+      this.note = { text: r.message, error: false };
     } catch (e) {
-      store.fail(e);
+      this.note = { text: errorText(e), error: true };
     } finally {
       this.busy = null;
     }
   }
 
-  private onArea(e: CustomEvent<{ rect: Rect }>) {
+  /** You drew a box round the stamp. What it read goes in the line under the date - no pop-up over
+   * the photo. Remembering the spot stays one press away (S, or the button under the photo). */
+  private async onArea(e: CustomEvent<{ rect: Rect }>) {
     const sel = store.selected;
     this.marking = false;
-    if (!sel) return;
+    if (!sel || this.busy) return;
     this.lastMarked = { id: sel.id, rect: e.detail.rect };
-    void this.act("Searching your box", async () => {
+    this.busy = "Searching your box";
+    this.note = null;
+    try {
       const rec = await api.readArea(sel.id, e.detail.rect);
-      if (rec.date) {
-        store.toast(`Read ${pretty(rec.date)} from your box${rec.source === "ai" ? " (AI)" : ""} - Enter to confirm`, {
-          label: "Remember spot",
-          run: () => void this.rememberSpot(),
-        });
+      store.upsert(rec);
+      if (store.selectedId === sel.id && rec.date) {
+        this.note = {
+          text: `Read ${pretty(rec.date)} from your box${rec.source === "ai" ? " (AI)" : ""}. Enter confirms · S remembers this spot.`,
+          error: false,
+        };
       }
-      return rec;
-    });
+    } catch (err) {
+      if (store.selectedId === sel.id) this.note = { text: errorText(err), error: true };
+    } finally {
+      this.busy = null;
+    }
   }
 
   private onCorner(e: CustomEvent<{ index: number }>) {
@@ -348,6 +421,8 @@ export class ReviewPage extends LitElement {
         all: unset; box-sizing: border-box; cursor: pointer;
         display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center;
         width: 100%; padding: 10px 12px; border-radius: var(--md-sys-shape-corner-large);
+        /* Rows scrolled out of sight are not laid out or painted - hundreds of them cost nothing. */
+        content-visibility: auto; contain-intrinsic-size: auto 60px;
       }
       .li:hover { background: color-mix(in srgb, var(--md-sys-color-on-surface) 6%, transparent); }
       .li[aria-selected="true"] { background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container); }
@@ -363,6 +438,8 @@ export class ReviewPage extends LitElement {
       .side { overflow: auto; padding: 20px; gap: 16px; }
       .date-card { background: var(--md-sys-color-surface-container); border-radius: var(--md-sys-shape-corner-large); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
       .big-date { font: 400 28px/36px var(--md-ref-typeface-brand); }
+      .note { font: 400 13px/18px var(--md-ref-typeface-plain); color: var(--md-sys-color-on-surface-variant); }
+      .note.error { color: var(--md-sys-color-error); }
       md-outlined-text-field { width: 100%; }
       .btns { display: flex; gap: 8px; flex-wrap: wrap; }
       .keys { font: 400 12px/18px var(--md-ref-typeface-plain); color: var(--md-sys-color-on-surface-variant); }
@@ -411,9 +488,9 @@ export class ReviewPage extends LitElement {
     </div>`;
   }
 
-  private renderDetail(sel: PhotoRecord) {
-    const list = this.list;
+  private renderDetail(sel: PhotoRecord, list: PhotoRecord[]) {
     const i = list.findIndex((r) => r.id === sel.id);
+    const note = this.note;
     return html`<div class="detail">
       <div class="pane stage-pane">
         <div class="stage-head">
@@ -446,6 +523,7 @@ export class ReviewPage extends LitElement {
             ${this.busy ? html`<span class="busy body-small muted"><md-circular-progress indeterminate></md-circular-progress>${this.busy}…</span>` : nothing}
           </div>
           <div class="big-date">${pretty(sel.date)}</div>
+          ${note ? html`<div class="note ${note.error ? "error" : ""}" role="status">${note.text}</div>` : nothing}
           ${sel.error ? html`<div class="body-medium" style="color:var(--md-sys-color-error)">${sel.error}</div>` : nothing}
           <md-outlined-text-field label="Date" placeholder="1998-07-15 or 7 15 98" .value=${this.draft}
             supporting-text="Enter saves and moves on"
@@ -481,7 +559,7 @@ export class ReviewPage extends LitElement {
     const sel = store.selected;
     return html`<div class="wrap">
       ${this.renderList(list)}
-      ${sel ? this.renderDetail(sel) : html`<div class="pane empty"><div class="body-large muted">Pick a photo.</div></div>`}
+      ${sel ? this.renderDetail(sel, list) : html`<div class="pane empty"><div class="body-large muted">Pick a photo.</div></div>`}
     </div>`;
   }
 }
