@@ -35,6 +35,8 @@ function matches(r: PhotoRecord, f: Filter): boolean {
 /** A line under the date: what your box read, or why it could not. Never covers the photo. */
 interface Note { text: string; error: boolean }
 
+type Switchy = HTMLElement & { selected: boolean };
+
 /** List-detail review: every photo, the stamp enlarged, and quick ways to fix a date. */
 export class ReviewPage extends LitElement {
   static properties = {
@@ -109,6 +111,19 @@ export class ReviewPage extends LitElement {
 
   private get list(): PhotoRecord[] {
     return store.records.filter((r) => r && matches(r, this.filter));
+  }
+
+  /** Photos "confirm all that agree" would take: two or more neighbours say the same date and the photo's own
+   *  stamp reading was fairly sure (the app checks again before it confirms anything). */
+  private get agreeing(): number {
+    let n = 0;
+    for (const r of store.records) {
+      if (
+        r && r.status === "check" && r.date && r.support >= 2 && (r.source === "stamp" || r.source === "stamp_ai") &&
+        !r.enhanced && !r.hinted && (r.analysis?.best?.confidence ?? 0) >= 0.25
+      ) n++;
+    }
+    return n;
   }
 
   /** Keep the selection valid and load pictures when the photo (or its reading) changes. */
@@ -275,8 +290,11 @@ export class ReviewPage extends LitElement {
     const before = sel.rotation;
     void this.act("Working out which way is up", async () => {
       const rec = await api.autoRotate(sel.id);
-      const how = rec.rotationBy === "ai" ? "the AI looked at the picture" : "from the way the date stamp reads";
-      store.toast(rec.rotation === before ? `Already the right way up (${how})` : `Turned to ${rec.rotation}° - ${how}`);
+      const how =
+        rec.rotationBy === "ai"
+          ? "the AI looked at the picture"
+          : "from the way the date stamp reads - right if the camera was held level";
+      store.toast(rec.rotation === before ? `Already the right way up (${how})` : `Turned to ${rec.rotation}\u00b0 - ${how}`);
       return rec;
     });
   }
@@ -285,14 +303,76 @@ export class ReviewPage extends LitElement {
     if (this.busy) return;
     this.busy = "Turning every photo the right way up";
     try {
-      const n = await api.autoRotateAll();
+      const s = await api.autoRotateAll();
       const recs = await api.getRecords();
       recs.forEach((r) => store.upsert(r));
-      store.toast(`Auto-rotated ${n} photo${n === 1 ? "" : "s"} (ones you turned yourself are left alone)`);
+      const parts = [`Turned ${s.changed} photo${s.changed === 1 ? "" : "s"}`];
+      if (s.alreadyRight) parts.push(`${s.alreadyRight} already right`);
+      if (s.byAi) parts.push(`${s.byAi} decided by the AI`);
+      if (s.byStamp) parts.push(`${s.byStamp} from the date stamp alone (right if the camera was held level)`);
+      if (s.noStamp) parts.push(`${s.noStamp} had nothing to go by - turn those with R`);
+      if (s.aiOverruled) parts.push(`${s.aiOverruled} AI answers upside-down to the stamp were ignored`);
+      if (s.aiFailed) parts.push(`${s.aiFailed} times the AI could not answer`);
+      store.toast(`${parts.join("; ")}. Photos you turned yourself were left alone.`);
     } catch (e) {
       store.fail(e);
     } finally {
       this.busy = null;
+    }
+  }
+
+  /** Confirm every photo whose date neighbouring photos back up. Only on your say-so. */
+  private async confirmAgreeing() {
+    if (this.busy) return;
+    this.busy = "Confirming the photos that agree";
+    try {
+      const n = await api.confirmAgreeing();
+      const recs = await api.getRecords();
+      recs.forEach((r) => store.upsert(r));
+      store.toast(`Confirmed ${n} photo${n === 1 ? "" : "s"} whose date neighbouring photos back up.`);
+    } catch (e) {
+      store.fail(e);
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  /** Read the unsure photos again with their confident neighbours' dates. Each stays "check". */
+  private async rereadNeighbors() {
+    if (this.busy) return;
+    this.busy = "Reading the unsure photos again with their neighbours";
+    try {
+      const n = await api.rereadWithNeighbors();
+      const recs = await api.getRecords();
+      recs.forEach((r) => store.upsert(r));
+      store.toast(n ? `${n} photo${n === 1 ? "" : "s"} read better with the help of their neighbours - check them.` : "Nothing changed.");
+    } catch (e) {
+      store.fail(e);
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  private setNeighbors(on: boolean) {
+    const s = store.settings;
+    if (s) void store.saveSettings({ ...s, neighbors: on });
+  }
+
+  private setRotateAi(on: boolean) {
+    const s = store.settings;
+    if (s) void store.saveSettings({ ...s, ai: { ...s.ai, rotateWithAi: on } });
+  }
+
+  /** Put the date neighbouring photos share in the date box; Enter uses it. */
+  private useSuggestion() {
+    const sel = store.selected;
+    if (!sel?.suggested) return;
+    this.draft = sel.suggested;
+    this.note = { text: `${pretty(sel.suggested)} is what the photos either side say. Check the print, then Enter confirms.`, error: false };
+    const field = this.renderRoot.querySelector("md-outlined-text-field") as (HTMLElement & { value: string; focus(): void }) | null;
+    if (field) {
+      field.value = sel.suggested;
+      field.focus();
     }
   }
 
@@ -374,7 +454,7 @@ export class ReviewPage extends LitElement {
       store.upsert(rec);
       if (store.selectedId === sel.id && rec.date) {
         this.note = {
-          text: `Read ${pretty(rec.date)} from your box${rec.source === "ai" ? " (AI)" : ""}. Enter confirms · S remembers this spot.`,
+          text: `Read ${pretty(rec.date)} from your box${rec.source === "ai" ? " (AI)" : ""}. Enter confirms \u00b7 S remembers this spot.`,
           error: false,
         };
       }
@@ -459,6 +539,8 @@ export class ReviewPage extends LitElement {
       .pane { background: var(--md-sys-color-surface-container-low); border-radius: var(--md-sys-shape-corner-extra-large); overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
       .list-head { padding: 20px 16px 8px 20px; }
       .rotate-all { margin: 4px 0 0 -12px; }
+      .switches { display: flex; flex-direction: column; gap: 6px; padding: 6px 0 2px; }
+      .sw { display: flex; align-items: center; gap: 10px; color: var(--md-sys-color-on-surface-variant); cursor: pointer; }
       md-chip-set { padding: 4px 12px 12px; }
       .list { overflow: auto; flex: 1; padding: 0 8px 12px; }
       .li {
@@ -484,6 +566,8 @@ export class ReviewPage extends LitElement {
       .big-date { font: 400 28px/36px var(--md-ref-typeface-brand); }
       .note { font: 400 13px/18px var(--md-ref-typeface-plain); color: var(--md-sys-color-on-surface-variant); }
       .note.error { color: var(--md-sys-color-error); }
+      .note.good { color: var(--md-sys-color-primary); }
+      .suggest { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
       md-outlined-text-field { width: 100%; }
       .btns { display: flex; gap: 8px; flex-wrap: wrap; }
       .keys { font: 400 12px/18px var(--md-ref-typeface-plain); color: var(--md-sys-color-on-surface-variant); }
@@ -499,13 +583,36 @@ export class ReviewPage extends LitElement {
   ];
 
   private renderList(list: PhotoRecord[]) {
+    const s = store.settings;
+    const agreeing = this.agreeing;
     return html`<div class="pane">
       <div class="list-head">
         <div class="title-large">Review</div>
-        <div class="body-medium muted">${store.count("check", "no_stamp", "error")} to check · ${store.count("ok", "confirmed")} dated</div>
+        <div class="body-medium muted">${store.count("check", "no_stamp", "error")} to check \u00b7 ${store.count("ok", "confirmed")} dated</div>
         <md-text-button class="rotate-all" ?disabled=${!!this.busy} @click=${() => this.autoRotateAll()}>
           <md-icon slot="icon">screen_rotation</md-icon>Auto-rotate all
         </md-text-button>
+        ${agreeing > 0
+          ? html`<md-text-button class="rotate-all" ?disabled=${!!this.busy}
+              title="Photos whose own stamp was read fairly surely and whose date two or more neighbouring photos share"
+              @click=${() => this.confirmAgreeing()}><md-icon slot="icon">done_all</md-icon>Confirm ${agreeing} that agree with their neighbours</md-text-button>`
+          : nothing}
+        ${s?.neighbors
+          ? html`<md-text-button class="rotate-all" ?disabled=${!!this.busy} title="Read the unsure photos again, using their confident neighbours' dates as a hint. Each stays 'check'."
+              @click=${() => this.rereadNeighbors()}><md-icon slot="icon">travel_explore</md-icon>Re-read unsure ones with neighbours</md-text-button>`
+          : nothing}
+        ${s
+          ? html`<div class="switches">
+              <label class="sw body-small" title="A roll is mostly shot on a few days, so photos next to each other help each other. Nothing is ever accepted without you.">
+                <md-switch ?selected=${s.neighbors} @change=${(e: Event) => this.setNeighbors((e.target as Switchy).selected)}></md-switch>
+                Use neighbouring photos
+              </label>
+              <label class="sw body-small" title="Auto-rotate is the only feature that shows the AI the whole photo (a small copy). Off: it goes by the date stamp alone and only stamp close-ups ever leave this PC.">
+                <md-switch ?selected=${s.ai.rotateWithAi} @change=${(e: Event) => this.setRotateAi((e.target as Switchy).selected)}></md-switch>
+                Auto-rotate may show the AI the whole photo
+              </label>
+            </div>`
+          : nothing}
       </div>
       <md-chip-set>
         ${FILTERS.map(
@@ -524,7 +631,7 @@ export class ReviewPage extends LitElement {
             @click=${() => { this.marking = false; store.select(r.id); }}>
             <span class="name title-small">${r.name}</span>
             <status-chip compact .status=${r.status} .source=${r.source}></status-chip>
-            <span class="sub body-small muted">${r.date ? pretty(r.date) : r.analysis?.best?.text || "—"}</span>
+            <span class="sub body-small muted">${r.date ? pretty(r.date) : r.suggested ? `${pretty(r.suggested)}?` : r.analysis?.best?.text || "\u2014"}${r.support > 0 && r.status !== "confirmed" ? ` \u00b7 +${r.support}` : ""}</span>
           </button>`,
         )}
         ${list.length === 0 ? html`<div class="body-medium muted" style="padding:16px">Nothing here.</div>` : nothing}
@@ -535,13 +642,14 @@ export class ReviewPage extends LitElement {
   private renderDetail(sel: PhotoRecord, list: PhotoRecord[]) {
     const i = list.findIndex((r) => r.id === sel.id);
     const note = this.note;
+    const unconfirmed = sel.status !== "confirmed" && sel.status !== "skipped";
     return html`<div class="detail">
       <div class="pane stage-pane">
         <div class="stage-head">
           <span class="name title-medium" title=${sel.path}>${sel.name}</span>
           <span class="body-small muted">${i >= 0 ? `${i + 1} / ${list.length}` : ""}</span>
-          <md-icon-button title="Previous (↑)" @click=${() => this.step(-1)}><md-icon>keyboard_arrow_up</md-icon></md-icon-button>
-          <md-icon-button title="Next (↓)" @click=${() => this.step(1)}><md-icon>keyboard_arrow_down</md-icon></md-icon-button>
+          <md-icon-button title="Previous (\u2191)" @click=${() => this.step(-1)}><md-icon>keyboard_arrow_up</md-icon></md-icon-button>
+          <md-icon-button title="Next (\u2193)" @click=${() => this.step(1)}><md-icon>keyboard_arrow_down</md-icon></md-icon-button>
         </div>
         <photo-stage .record=${sel} .preview=${this.preview} ?marking=${this.marking}
           @area-selected=${this.onArea}></photo-stage>
@@ -566,11 +674,27 @@ export class ReviewPage extends LitElement {
           <div class="row">
             <status-chip .status=${sel.status} .source=${sel.source}></status-chip>
             <span class="spacer"></span>
-            ${this.busy ? html`<span class="busy body-small muted"><md-circular-progress indeterminate></md-circular-progress>${this.busy}…</span>` : nothing}
+            ${this.busy ? html`<span class="busy body-small muted"><md-circular-progress indeterminate></md-circular-progress>${this.busy}\u2026</span>` : nothing}
           </div>
           <div class="big-date">${pretty(sel.date)}</div>
           ${sel.enhanced && sel.status === "check"
             ? html`<div class="note" role="status">Read from a brightened copy (${sel.enhanced}) - check it against the photo.</div>`
+            : nothing}
+          ${sel.hinted && unconfirmed
+            ? html`<div class="note" role="status">The neighbouring photos' dates helped read this one - check it against the print.</div>`
+            : nothing}
+          ${sel.swapped && unconfirmed
+            ? html`<div class="note" role="status">Day and month were swapped to match the neighbouring photos (the stamp could mean either).</div>`
+            : nothing}
+          ${sel.date && sel.support > 0 && unconfirmed
+            ? html`<div class="note good" role="status">${sel.support} neighbouring photo${sel.support === 1 ? " has" : "s have"} the same date.</div>`
+            : nothing}
+          ${sel.note ? html`<div class="note error" role="status">${sel.note}</div>` : nothing}
+          ${!sel.date && sel.suggested
+            ? html`<div class="suggest">
+                <span class="note">The photos either side both say ${pretty(sel.suggested)}.</span>
+                <md-text-button ?disabled=${!!this.busy} @click=${() => this.useSuggestion()}>Use it</md-text-button>
+              </div>`
             : nothing}
           ${note ? html`<div class="note ${note.error ? "error" : ""}" role="status">${note.text}</div>` : nothing}
           ${sel.error ? html`<div class="body-medium" style="color:var(--md-sys-color-error)">${sel.error}</div>` : nothing}
@@ -588,8 +712,8 @@ export class ReviewPage extends LitElement {
         </div>
         <stamp-panel .record=${sel} .views=${this.views} ?loading=${!this.views} @read-corner=${this.onCorner}></stamp-panel>
         <div class="keys">
-          <kbd>Enter</kbd> confirm · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>0-9</kbd> type a date · <kbd>Ctrl+B</kbd> same as before ·
-          <kbd>M</kbd> mark · <kbd>S</kbd> remember spot · <kbd>A</kbd> ask AI · <kbd>R</kbd> turn · <kbd>O</kbd> auto-rotate · <kbd>Del</kbd> no date
+          <kbd>Enter</kbd> confirm \u00b7 <kbd>\u2191</kbd><kbd>\u2193</kbd> move \u00b7 <kbd>0-9</kbd> type a date \u00b7 <kbd>Ctrl+B</kbd> same as before \u00b7
+          <kbd>M</kbd> mark \u00b7 <kbd>S</kbd> remember spot \u00b7 <kbd>A</kbd> ask AI \u00b7 <kbd>R</kbd> turn \u00b7 <kbd>O</kbd> auto-rotate \u00b7 <kbd>Del</kbd> no date
         </div>
       </div>
     </div>`;
