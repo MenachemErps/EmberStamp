@@ -1,6 +1,6 @@
 use super::blocking;
 use crate::services::ai::{self, orient};
-use crate::services::{decide, logger, marks, preview};
+use crate::services::{decide, logger, marks, preview, training};
 use crate::state::{AppState, DateSource, PhotoRecord, ReviewStatus, RotationSource};
 use ember_core::{layout, read_marked, upright_crop, view_enhance, Corner, Rect, SearchWindow, Status};
 use rayon::prelude::*;
@@ -8,6 +8,10 @@ use serde::Serialize;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
+
+/// Readings kept per photo. Each box you draw adds one; without a cap, marking the same photo over and
+/// over made its record (sent to the window on every change) grow without end.
+const MAX_CANDIDATES: usize = 8;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +140,9 @@ fn apply_area_reading(
     let turn = rotation.unwrap_or_else(|| ember_core::outward_rotation(print, rect));
     let started = std::time::Instant::now();
     let reading = read_marked(&img, rect, rotation, &settings.engine);
+    // With the log on, the engine leaves notes on this worker thread. Nothing here writes them, and
+    // worker threads are reused, so without this they piled up for as long as the app ran.
+    let _ = ember_core::diag::take();
     if user_box {
         if let Ok(rec) = state.record(id) {
             marks::record_mark(&state.config_dir, &rec, print, rect, turn, reading.as_ref());
@@ -174,6 +181,7 @@ fn apply_area_reading(
         if let Some(reading) = &reading {
             if let Some(a) = r.analysis.as_mut() {
                 a.candidates.insert(0, reading.clone());
+                a.candidates.truncate(MAX_CANDIDATES);
                 if reading.date.is_some() || ai_date.is_none() {
                     a.best = Some(reading.clone());
                 }
@@ -306,6 +314,7 @@ pub fn set_date(app: AppHandle, id: usize, date: Option<String>) -> Result<Photo
         }
     })?;
     marks::record_date(&state.config_dir, &rec);
+    training::on_date_set(&app, &rec);
     logger::note(1, || {
         format!("date on photo #{id} set to {} (status {:?}, source {:?})", rec.date.as_deref().unwrap_or("none"), rec.status, rec.source)
     });
@@ -322,6 +331,7 @@ pub fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
     }
     let confirmed = state.update_record(id, |r| r.status = ReviewStatus::Confirmed)?;
     marks::record_date(&state.config_dir, &confirmed);
+    training::on_date_set(&app, &confirmed);
     logger::note(1, || format!("date on photo #{id} confirmed as {} (source {:?})", confirmed.date.as_deref().unwrap_or("none"), confirmed.source));
     Ok(confirmed)
 }
