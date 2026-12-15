@@ -238,11 +238,15 @@ pub async fn read_corner(app: AppHandle, id: usize, index: usize) -> Result<Phot
     blocking(move || {
         let state = app.state::<AppState>();
         let rec = state.record(id)?;
-        let win = rec
-            .analysis
-            .as_ref()
-            .and_then(|a| a.windows.get(index).copied())
-            .ok_or("that corner is not available")?;
+        // The same windows Review shows: the reader's, or - for a photo not read yet - the layout's.
+        let win = match rec.analysis.as_ref() {
+            Some(a) => a.windows.get(index).copied(),
+            None => {
+                let img = state.image(id)?;
+                layout::search_windows(layout::print_rect(&img), &state.settings().engine).get(index).copied()
+            }
+        }
+        .ok_or("that corner is not available")?;
         apply_area_reading(&app, id, win.rect, Some(win.rotation), false)
     })
     .await
