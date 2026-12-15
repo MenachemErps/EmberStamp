@@ -29,6 +29,9 @@ const HEADER: [&str; 5] = ["image", "text", "photo", "date", "how"];
 
 /// One writer at a time: several confirms can be saving at once, and they share one labels.csv.
 static WRITE: Mutex<()> = Mutex::new(());
+/// One photo's save at a time, in the order they run. Each re-reads the photo as it is by then, so a
+/// quick second change (a corrected date) can never be overwritten by the first save finishing last.
+static TASK: Mutex<()> = Mutex::new(());
 
 /// What is in the training folder now.
 #[derive(Debug, Clone, Serialize)]
@@ -70,11 +73,20 @@ fn folder_of(state: &AppState) -> Option<String> {
 /// Called after a photo's date was set, confirmed or cleared. Saves (or removes) its crop in the
 /// background; returns at once.
 pub fn on_date_set(app: &AppHandle, rec: &PhotoRecord) {
-    let Some(folder) = folder_of(&app.state::<AppState>()) else { return };
+    if folder_of(&app.state::<AppState>()).is_none() {
+        return;
+    }
     let app = app.clone();
     let rec = rec.clone();
     std::thread::spawn(move || {
+        let _task = TASK.lock().unwrap_or_else(|e| e.into_inner());
         let state = app.state::<AppState>();
+        // Training may have been switched off (or the folder changed) while this waited.
+        let Some(folder) = folder_of(&state) else { return };
+        let rec = match state.record(rec.id) {
+            Ok(now) if now.path == rec.path => now,
+            _ => rec,
+        };
         let engine = state.settings().engine;
         let result = if rec.status == ReviewStatus::Confirmed && rec.date.is_some() {
             load(&state, &rec).and_then(|img| save_one(Path::new(&folder), &rec, &img, &engine).map(|_| ()))
