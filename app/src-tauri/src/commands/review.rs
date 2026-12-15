@@ -1,6 +1,7 @@
 use super::blocking;
 use crate::services::ai::{self, orient};
-use crate::services::{decide, logger, marks, preview, training};
+use crate::services::settings_store::Settings;
+use crate::services::{consensus, decide, logger, marks, preview, training};
 use crate::state::{AppState, DateSource, PhotoRecord, ReviewStatus, RotationSource};
 use ember_core::{layout, read_marked_ex, upright_crop, view_enhance, Corner, Rect, SearchWindow, Status};
 use rayon::prelude::*;
@@ -204,11 +205,18 @@ fn apply_area_reading(
             r.source = DateSource::Stamp;
             r.status = ReviewStatus::Check;
             r.enhanced = enhanced.clone();
+            // A new reading of a box you drew: nothing about the old one (neighbour help, a swap) applies.
+            r.hinted = false;
+            r.swapped = false;
+            r.note = None;
         } else if let Some(d) = &ai_date {
             r.date = Some(d.clone());
             r.source = DateSource::Ai;
             r.status = ReviewStatus::Check;
             r.enhanced = None;
+            r.hinted = false;
+            r.swapped = false;
+            r.note = None;
         }
     })?;
     // A new reading takes the photo out of "confirmed", so the training crop saved when it was
@@ -217,7 +225,8 @@ fn apply_area_reading(
         training::on_date_set(app, &rec);
     }
     if stamp_date.is_some() || ai_date.is_some() {
-        return Ok(rec);
+        consensus::refresh(app);
+        return state.record(id);
     }
     let seen = reading.map(|r| r.text).unwrap_or_default();
     let mut msg = if seen.trim().is_empty() {
@@ -318,12 +327,16 @@ pub async fn read_enhanced(app: AppHandle, id: usize, rect: Option<Rect>) -> Res
             r.source = DateSource::Stamp;
             r.status = ReviewStatus::Check;
             r.enhanced = Some(variant.to_string());
+            r.hinted = false;
+            r.swapped = false;
+            r.note = None;
         })?;
         // The photo is no longer "confirmed", so the crop saved when it was confirmed is taken out again.
         if was_confirmed {
             training::on_date_set(&app, &updated);
         }
-        Ok(updated)
+        consensus::refresh(&app);
+        state.record(id)
     })
     .await
 }
@@ -360,7 +373,9 @@ pub async fn ai_read(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
             }
             r.status = ReviewStatus::Pending;
             decide::apply(r, &settings);
-        })
+        })?;
+        consensus::refresh(&app);
+        state.record(id)
     })
     .await
 }
@@ -394,28 +409,94 @@ pub fn set_date(app: AppHandle, id: usize, date: Option<String>) -> Result<Photo
                 r.status = ReviewStatus::Skipped;
             }
         }
+        r.suggested = None;
+        r.swapped = false;
+        r.note = None;
     })?;
     marks::record_date(&state.config_dir, &rec);
     training::on_date_set(&app, &rec);
     logger::note(1, || {
         format!("date on photo #{id} set to {} (status {:?}, source {:?})", rec.date.as_deref().unwrap_or("none"), rec.status, rec.source)
     });
-    Ok(rec)
+    // Its neighbours' support and suggestions depend on this date now.
+    consensus::refresh(&app);
+    state.record(id)
 }
 
-/// Accept the date as shown.
-#[tauri::command]
-pub fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
+/// Confirm one photo's date as it stands. Used by [`confirm`] and by [`confirm_agreeing`].
+fn confirm_one(app: &AppHandle, id: usize) -> Result<PhotoRecord, String> {
     let state = app.state::<AppState>();
     let rec = state.record(id)?;
     if rec.date.is_none() {
         return Err("there is no date to confirm - type one first".into());
     }
-    let confirmed = state.update_record(id, |r| r.status = ReviewStatus::Confirmed)?;
+    let confirmed = state.update_record(id, |r| {
+        r.status = ReviewStatus::Confirmed;
+        r.suggested = None;
+    })?;
     marks::record_date(&state.config_dir, &confirmed);
-    training::on_date_set(&app, &confirmed);
+    training::on_date_set(app, &confirmed);
     logger::note(1, || format!("date on photo #{id} confirmed as {} (source {:?})", confirmed.date.as_deref().unwrap_or("none"), confirmed.source));
     Ok(confirmed)
+}
+
+/// Accept the date as shown.
+#[tauri::command]
+pub fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
+    confirm_one(&app, id)?;
+    consensus::refresh(&app);
+    app.state::<AppState>().record(id)
+}
+
+/// Confirm every photo whose date neighbouring photos back up (see `consensus::eligible_to_confirm`):
+/// two or more neighbours say the same date, and the photo's own stamp reading was fairly sure. Returns how
+/// many were confirmed. Only ever on your say-so: nothing calls this by itself.
+#[tauri::command]
+pub async fn confirm_agreeing(app: AppHandle) -> Result<usize, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        if state.scanning.load(Ordering::SeqCst) {
+            return Err("wait for the folder to finish reading first".into());
+        }
+        let ids: Vec<usize> = state
+            .records
+            .lock()
+            .map_err(|_| "busy".to_string())?
+            .iter()
+            .filter(|r| consensus::eligible_to_confirm(r))
+            .map(|r| r.id)
+            .collect();
+        let mut n = 0;
+        for id in ids {
+            if confirm_one(&app, id).is_ok() {
+                n += 1;
+            }
+        }
+        consensus::refresh(&app);
+        Ok(n)
+    })
+    .await
+}
+
+/// Read the photos the reader was unsure of again, with their confident neighbours' dates as hints
+/// (after you have confirmed more, there are more neighbours to go by). Returns how many were improved;
+/// each stays "check".
+#[tauri::command]
+pub async fn reread_with_neighbors(app: AppHandle) -> Result<usize, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        if state.scanning.load(Ordering::SeqCst) {
+            return Err("wait for the folder to finish reading first".into());
+        }
+        if !state.settings().neighbors {
+            return Err("Switch on \"Use neighbouring photos\" in Settings first.".into());
+        }
+        state.cancel.store(false, Ordering::SeqCst);
+        let n = consensus::second_pass(&app);
+        consensus::annotate_now(&app);
+        Ok(n)
+    })
+    .await
 }
 
 /// Turn the photo (clockwise degrees to view it upright; saved as EXIF orientation).
@@ -429,7 +510,14 @@ pub fn set_rotation(app: AppHandle, id: usize, rotation: i32) -> Result<PhotoRec
     })
 }
 
-/// Work out which way up this photo goes. `use_ai` defaults to "if an AI key is set".
+/// Auto-rotate may ask the AI (which sees a small copy of the whole photo) only when a key is set AND
+/// "let auto-rotate send whole photos to the AI" is on.
+fn rotate_ai_allowed(settings: &Settings) -> bool {
+    settings.ai.rotate_with_ai && settings.ai.key().is_some()
+}
+
+/// Work out which way up this photo goes. `use_ai` defaults to "if an AI key is set and the setting allows".
+/// The AI's answer is put together with the date stamp (see `orient::reconcile`).
 #[tauri::command]
 pub async fn auto_rotate(app: AppHandle, id: usize, use_ai: Option<bool>) -> Result<PhotoRecord, String> {
     blocking(move || {
@@ -437,28 +525,48 @@ pub async fn auto_rotate(app: AppHandle, id: usize, use_ai: Option<bool>) -> Res
         let settings = state.settings();
         let rec = state.record(id)?;
         let img = state.image(id)?;
-        let use_ai = use_ai.unwrap_or_else(|| settings.ai.key().is_some());
-        let (rotation, by) = orient::decide(&rec, &img, use_ai.then_some(&settings.ai))?;
+        let use_ai = use_ai.unwrap_or_else(|| rotate_ai_allowed(&settings));
+        let d = orient::decide(&rec, &img, use_ai.then_some(&settings.ai))?;
+        logger::note(1, || format!("auto-rotate photo #{id}: turn {} by {:?} ({:?})", d.rotation, d.by, d.why));
         state.update_record(id, |r| {
-            r.rotation = rotation;
-            r.rotation_by = by;
+            r.rotation = d.rotation;
+            r.rotation_by = d.by;
         })
     })
     .await
 }
 
-/// Auto-rotate every photo you have not turned yourself. Returns how many were set. Each updated
-/// photo is also sent as a `scan-item` event. AI calls stop at the AI call limit (then the stamp
-/// decides).
+/// What "auto-rotate all" did, so the window can say it truthfully.
+#[derive(Serialize, Default, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RotateSummary {
+    /// Photos whose turn changed.
+    pub changed: usize,
+    /// Photos decided by the AI (turned or already right).
+    pub by_ai: usize,
+    /// Photos decided by the date stamp alone - right only if the camera was held level.
+    pub by_stamp: usize,
+    /// Photos already turned the way it was decided.
+    pub already_right: usize,
+    /// Photos with nothing to go by (no stamp read, and no usable AI answer).
+    pub no_stamp: usize,
+    /// Photos where the AI could not be asked or gave nonsense (the stamp was used).
+    pub ai_failed: usize,
+    /// AI answers a half turn from the stamp, ignored (the stamp was used).
+    pub ai_overruled: usize,
+}
+
+/// Auto-rotate every photo you have not turned yourself. Each updated photo is also sent as a `scan-item`
+/// event. AI calls stop at the AI call limit (then the stamp decides).
 #[tauri::command]
-pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<usize, String> {
+pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<RotateSummary, String> {
     blocking(move || {
         let state = app.state::<AppState>();
         if state.scanning.load(Ordering::SeqCst) {
             return Err("wait for the scan to finish".into());
         }
         let settings = state.settings();
-        let use_ai = use_ai.unwrap_or_else(|| settings.ai.key().is_some());
+        let use_ai = use_ai.unwrap_or_else(|| rotate_ai_allowed(&settings));
         let ids: Vec<usize> = state
             .records
             .lock()
@@ -470,6 +578,12 @@ pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<usi
         let limit = settings.ai.max_calls;
         let calls = AtomicU32::new(0);
         let changed = AtomicUsize::new(0);
+        let by_ai = AtomicUsize::new(0);
+        let by_stamp = AtomicUsize::new(0);
+        let already_right = AtomicUsize::new(0);
+        let no_stamp = AtomicUsize::new(0);
+        let ai_failed = AtomicUsize::new(0);
+        let ai_overruled = AtomicUsize::new(0);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(if use_ai { 4 } else { 2 })
             .build()
@@ -480,26 +594,60 @@ pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<usi
                 let ai_ok = use_ai && (limit == 0 || calls.fetch_add(1, Ordering::SeqCst) < limit);
                 let decided = if ai_ok {
                     match ember_core::load_rgb(Path::new(&rec.path)) {
-                        Ok(img) => orient::decide(&rec, &img, Some(&settings.ai)).ok(),
-                        Err(_) => None,
+                        Ok(img) => orient::decide(&rec, &img, Some(&settings.ai)),
+                        Err(_) => orient::decide_stamp_only(&rec),
                     }
                 } else {
-                    orient::from_stamp(&rec).map(|r| (r, RotationSource::Stamp))
+                    orient::decide_stamp_only(&rec)
                 };
-                let Some((rotation, by)) = decided else { return };
+                let Ok(d) = decided else {
+                    no_stamp.fetch_add(1, Ordering::SeqCst);
+                    return;
+                };
+                match d.why {
+                    orient::Why::AiFailed => {
+                        ai_failed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    orient::Why::AiOverruled => {
+                        ai_overruled.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                if d.by == RotationSource::Ai {
+                    by_ai.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    by_stamp.fetch_add(1, Ordering::SeqCst);
+                }
+                let turned = d.rotation != rec.rotation;
+                if turned {
+                    changed.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    already_right.fetch_add(1, Ordering::SeqCst);
+                }
                 let updated = state.update_record(id, |r| {
                     if r.rotation_by != RotationSource::Manual {
-                        r.rotation = rotation;
-                        r.rotation_by = by;
+                        r.rotation = d.rotation;
+                        r.rotation_by = d.by;
                     }
                 });
-                if let Ok(rec) = updated {
-                    changed.fetch_add(1, Ordering::SeqCst);
-                    let _ = app.emit("scan-item", &rec);
+                if turned {
+                    if let Ok(rec) = updated {
+                        let _ = app.emit("scan-item", &rec);
+                    }
                 }
             })
         });
-        Ok(changed.load(Ordering::SeqCst))
+        let summary = RotateSummary {
+            changed: changed.load(Ordering::SeqCst),
+            by_ai: by_ai.load(Ordering::SeqCst),
+            by_stamp: by_stamp.load(Ordering::SeqCst),
+            already_right: already_right.load(Ordering::SeqCst),
+            no_stamp: no_stamp.load(Ordering::SeqCst),
+            ai_failed: ai_failed.load(Ordering::SeqCst),
+            ai_overruled: ai_overruled.load(Ordering::SeqCst),
+        };
+        logger::write(1, &format!("auto-rotate all: {summary:?}"));
+        Ok(summary)
     })
     .await
 }

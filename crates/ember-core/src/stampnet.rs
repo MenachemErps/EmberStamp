@@ -13,9 +13,15 @@
 //! texts with their probabilities; the first one that is a real date wins and its probability
 //! (summed over texts meaning the same date) is the confidence.
 //!
+//! When the most likely text is *not* a usable date (a year outside the range, a stray character), [`read`]
+//! does not just take the first usable text further down the list: `constrain` scores a wider set of readings
+//! with the reader's own probabilities, and answers "no date" (saying why) rather than a very unlikely guess.
+//!
 //! Pure Rust, no runtime to install: about 80 million multiply-adds per crop.
 
+use crate::constrain;
 use crate::date_parse::{self, DateCandidate};
+use crate::diag;
 use crate::model::EngineOptions;
 use image::RgbImage;
 use std::collections::HashMap;
@@ -375,12 +381,44 @@ pub struct NetRead {
 
 /// Read an upright crop around one stamp row. `None` when no model is bundled.
 pub fn read(crop: &RgbImage, opts: &EngineOptions) -> Option<NetRead> {
+    read_outcome(crop, opts).map(|(r, _)| r)
+}
+
+/// [`read`], and how the reading came about (`constrain::Outcome`): the reader's own reading, one a
+/// neighbouring photo's date settled, the closest usable reading when its top text was not a date, or no
+/// date at all (with the reason). The detailed log says what happened whenever it is not the plain case.
+pub fn read_outcome(crop: &RgbImage, opts: &EngineOptions) -> Option<(NetRead, constrain::Outcome)> {
     let net = net()?;
     if crop.width() < 4 || crop.height() < 4 {
         return None;
     }
     let lp = log_probs(net, &prepare(crop));
-    Some(decode(&beam_search(&lp, 16), opts))
+    let beams = beam_search(&lp, 16);
+    let (read, outcome) = constrain::decide(&lp, &beams, opts);
+    match &outcome {
+        constrain::Outcome::Normal => {}
+        constrain::Outcome::Hinted => diag::note(diag::DETAIL, || {
+            format!("  reader: {:?} - the neighbouring photos' dates helped (confidence {:.2})", read.text, read.confidence)
+        }),
+        constrain::Outcome::Constrained => diag::note(diag::DETAIL, || {
+            format!(
+                "  reader: its top reading {:?} was not a usable date; the closest usable reading is {:?} (confidence {:.2})",
+                beams.first().map(|b| b.0.as_str()).unwrap_or(""),
+                read.text,
+                read.confidence
+            )
+        }),
+        constrain::Outcome::Rejected(why) => diag::note(diag::DETAIL, || {
+            let mut s = format!("  reader: no usable date - it saw {:?} (probability {:.2})", why.top_text, why.top_p);
+            if let Some(d) = why.out_of_range {
+                s.push_str(&format!(": {d} is outside the year range ({}-{})", opts.min_year, opts.max_year));
+            } else if let Some((t, p)) = &why.closest {
+                s.push_str(&format!("; the closest usable reading {t:?} has probability {p:.3}, too unlikely"));
+            }
+            s
+        }),
+    }
+    Some((read, outcome))
 }
 
 /// Pick the most likely text that is a real date. Only exact three-group readings count: the

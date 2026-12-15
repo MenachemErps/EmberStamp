@@ -20,8 +20,10 @@
 //! 5. [`line_finder::find_rows`] - group the marks into rows shaped like a date stamp.
 //! 6. [`stampnet::read`] - the trained reader reads each row from the colour pixels (when the
 //!    model is bundled); [`sevenseg::read_row`] - the older segment-by-segment reader - is the
-//!    fallback.
-//! 7. [`date_parse::parse`] - turn `'98 7 15` into 1998-07-15, trying the common camera orders.
+//!    fallback. When its top text is not a usable date, [`constrain`] looks for a better reading per
+//!    character inside the year range, or says there is no date (and why), instead of reporting a guess.
+//! 7. [`date_parse::parse`] - turn `'98 7 15` into 1998-07-15, trying the common camera orders. A year outside
+//!    `EngineOptions::min_year .. max_year` is not a date; [`date_parse::out_of_range`] says which one it was.
 //! 8. [`exif`] / [`export`] - write the date into a copy of the file.
 //!
 //! [`engine::read_marked`] reads a box you drew much harder (several sizes, looser thresholds); the
@@ -37,11 +39,15 @@
 //! finds always waits for the user to check it (`analyze_image_ex` / `read_marked_ex` also say when that
 //! happened). With it off, nothing differs from before.
 //!
+//! `EngineOptions::date_hints` (set by the app, one photo at a time) lets neighbouring photos' dates nudge the
+//! reader towards a date it has real evidence for (see [`constrain`]); with no hints, nothing changes.
+//!
 //! `analyze_image`, `analyze_path` and `read_marked` below are [`boost`]'s; `engine::analyze_image` is
 //! the plain search under them, and [`spot`] the spot-aware one in between. [`diag`] collects a
 //! plain-language trace of what they did, for the app's log, when the app turns it on.
 
 pub mod boost;
+pub mod constrain;
 pub mod date_parse;
 pub mod diag;
 pub mod dots;

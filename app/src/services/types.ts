@@ -65,6 +65,16 @@ export interface PhotoRecord {
   error: string | null;
   /** The brightened variant's name when this photo's date came only from a brightened copy of the stamp. */
   enhanced?: string | null;
+  /** How many neighbouring photos independently say the same date. */
+  support: number;
+  /** For a photo with no readable date between two that agree: the date they share (only a suggestion). */
+  suggested: string | null;
+  /** The date is the day/month swap of the reader's first choice, taken because the neighbours have it. */
+  swapped: boolean;
+  /** The neighbours' dates helped read this photo. Such a date always waits for a check. */
+  hinted: boolean;
+  /** Why there is no date, when the reader saw one outside the years you set. */
+  note: string | null;
 }
 
 export type DateOrder = "auto" | "mdy" | "dmy" | "ymd";
@@ -136,6 +146,8 @@ export interface AiSettings {
   /** Photos sent to the AI together in one request while a folder is read (1-30). */
   batchSize: number;
   trustAi: boolean;
+  /** Auto-rotate may show the AI a small copy of the WHOLE photo (the only feature that does). */
+  rotateWithAi: boolean;
 }
 
 export interface Appearance { theme: "system" | "light" | "dark"; seed: string }
@@ -155,6 +167,8 @@ export interface Settings {
   recursive: boolean;
   logLevel: LogLevel;
   training: TrainingSettings;
+  /** Use the photos next to one to firm up its date. Nothing it does ever accepts a date without you. */
+  neighbors: boolean;
 }
 
 /** The settings as they are now, and a sentence saying what just happened. */
@@ -180,6 +194,17 @@ export interface StampViews { stamp: CropView | null; corners: CropView[] }
 
 export interface ScanProgress { done: number; total: number; aiCalls: number }
 export interface ScanFinished { done: number; total: number; cancelled: boolean }
+
+/** What "auto-rotate all" did. */
+export interface RotateSummary {
+  changed: number;
+  byAi: number;
+  byStamp: number;
+  alreadyRight: number;
+  noStamp: number;
+  aiFailed: number;
+  aiOverruled: number;
+}
 
 export interface ExportResult { source: string; target: string | null; exifWritten: boolean; note: string | null; error: string | null }
 export interface ExportProgress { done: number; total: number; current: string }

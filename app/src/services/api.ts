@@ -6,7 +6,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AiSettings, ExportOptions, ExportProgress, ExportSummary, LogInfo, MarksInfo, PhotoRecord, Preview, Rect,
-  ScanFinished, ScanProgress, Settings, SpotResult, StampSpot, StampViews, TrainingInfo, TrainingSaveAll,
+  RotateSummary, ScanFinished, ScanProgress, Settings, SpotResult, StampSpot, StampViews, TrainingInfo, TrainingSaveAll,
 } from "./types";
 
 export const api = {
@@ -50,11 +50,15 @@ export const api = {
   aiRead: (id: number) => invoke<PhotoRecord>("ai_read", { id }),
   setDate: (id: number, date: string | null) => invoke<PhotoRecord>("set_date", { id, date }),
   confirm: (id: number) => invoke<PhotoRecord>("confirm", { id }),
+  /** Confirm every photo whose date two or more neighbours back up; returns how many. */
+  confirmAgreeing: () => invoke<number>("confirm_agreeing"),
+  /** Read the unsure photos again with their confident neighbours' dates; returns how many improved. */
+  rereadWithNeighbors: () => invoke<number>("reread_with_neighbors"),
   setRotation: (id: number, rotation: number) => invoke<PhotoRecord>("set_rotation", { id, rotation }),
-  /** Smart auto-rotate one photo. `useAi` defaults to "if an AI key is set". */
+  /** Smart auto-rotate one photo. `useAi` defaults to "if an AI key is set and the setting allows". */
   autoRotate: (id: number, useAi?: boolean) => invoke<PhotoRecord>("auto_rotate", { id, useAi: useAi ?? null }),
-  /** Auto-rotate every photo you have not turned yourself; returns how many were set. */
-  autoRotateAll: (useAi?: boolean) => invoke<number>("auto_rotate_all", { useAi: useAi ?? null }),
+  /** Auto-rotate every photo you have not turned yourself; says how each was decided. */
+  autoRotateAll: (useAi?: boolean) => invoke<RotateSummary>("auto_rotate_all", { useAi: useAi ?? null }),
 
   exportPhotos: (options: ExportOptions, includeUnchecked: boolean) =>
     invoke<number>("export_photos", { options, includeUnchecked }),

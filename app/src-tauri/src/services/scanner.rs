@@ -2,7 +2,7 @@
 //! Photos that need the AI helper are collected and asked about several at a time.
 //! With the log on (Settings > Troubleshooting) each photo leaves a block saying what was looked at.
 
-use super::{ai, decide, logger};
+use super::{ai, consensus, decide, logger};
 use crate::state::{AiReading, AppState, PhotoRecord, ReviewStatus};
 use ember_core::SearchWindow;
 use rayon::prelude::*;
@@ -264,11 +264,12 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
     logger::note(1, || {
         let s = state.settings();
         format!(
-            "scan started: {} ({} images{}); AI mode {:?}; settings: {}",
+            "scan started: {} ({} images{}); AI mode {:?}; neighbouring photos {}; settings: {}",
             folder.display(),
             total,
             if recursive { ", including sub-folders" } else { "" },
             s.ai.mode,
+            if s.neighbors { "on" } else { "off" },
             ember_core::diag::options_text(&s.engine)
         )
     });
@@ -338,6 +339,11 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
             send_batch(&app2, rest);
             let n = done.load(Ordering::SeqCst);
             let _ = app2.emit("scan-progress", Progress { done: n, total, ai_calls: state.ai_calls.load(Ordering::SeqCst) });
+        }
+        // With every photo read, the neighbouring photos can help: the unsure ones are read again with their
+        // confident neighbours' dates, and each photo is marked with how many neighbours agree.
+        if !state.cancel.load(Ordering::SeqCst) {
+            consensus::after_scan(&app2);
         }
         let cancelled = state.cancel.load(Ordering::SeqCst);
         state.scanning.store(false, Ordering::SeqCst);
