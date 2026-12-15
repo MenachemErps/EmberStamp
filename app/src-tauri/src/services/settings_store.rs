@@ -130,6 +130,16 @@ impl LogLevel {
     }
 }
 
+/// Saving the stamp of every photo you confirm, for teaching the reader (see services/training.rs).
+/// Off until you switch it on.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TrainingSettings {
+    pub enabled: bool,
+    /// Where labels.csv and the crops go.
+    pub folder: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -140,6 +150,7 @@ pub struct Settings {
     pub last_folder: Option<String>,
     pub recursive: bool,
     pub log_level: LogLevel,
+    pub training: TrainingSettings,
 }
 
 const FILE: &str = "settings.json";

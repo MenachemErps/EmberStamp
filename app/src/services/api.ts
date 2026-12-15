@@ -6,7 +6,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AiSettings, ExportOptions, ExportProgress, ExportSummary, LogInfo, MarksInfo, PhotoRecord, Preview, Rect,
-  ScanFinished, ScanProgress, Settings, SpotResult, StampSpot, StampViews,
+  ScanFinished, ScanProgress, Settings, SpotResult, StampSpot, StampViews, TrainingInfo, TrainingSaveAll,
 } from "./types";
 
 export const api = {
@@ -22,6 +22,11 @@ export const api = {
   openLogFolder: () => invoke<void>("open_log_folder"),
   /** How many boxes you marked and dates you confirmed have been kept for teaching the app. */
   marksInfo: () => invoke<MarksInfo>("marks_info"),
+
+  /** What is in the training-crops folder. */
+  trainingInfo: () => invoke<TrainingInfo>("training_info"),
+  /** Save the stamp crop of every photo confirmed so far. */
+  trainingSaveAll: () => invoke<TrainingSaveAll>("training_save_all"),
 
   /** Remember the box you drew round a stamp as where this camera prints its date. */
   rememberSpot: (id: number, rect: Rect) => invoke<SpotResult>("remember_spot", { id, rect }),
@@ -70,6 +75,8 @@ export const events = {
   scanFinished: (cb: (f: ScanFinished) => void) => on<ScanFinished>("scan-finished", cb),
   exportProgress: (cb: (p: ExportProgress) => void) => on<ExportProgress>("export-progress", cb),
   exportFinished: (cb: (s: ExportSummary) => void) => on<ExportSummary>("export-finished", cb),
+  /** A training crop could not be saved (the date itself was saved). */
+  trainingError: (cb: (message: string) => void) => on<string>("training-error", cb),
 };
 
 /** Turn whatever Tauri threw into a readable message. */

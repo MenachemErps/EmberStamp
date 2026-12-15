@@ -1,6 +1,6 @@
 use super::blocking;
 use crate::services::settings_store::{AiSettings, Settings};
-use crate::services::{ai, logger, marks};
+use crate::services::{ai, logger, marks, training};
 use crate::state::AppState;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -92,4 +92,16 @@ pub struct MarksInfo {
 pub fn marks_info(state: State<'_, AppState>) -> MarksInfo {
     let (marks, dates) = marks::counts(&state.config_dir);
     MarksInfo { path: marks::path(&state.config_dir).display().to_string(), marks, dates }
+}
+
+/// What is in the training-crops folder (see services/training.rs).
+#[tauri::command]
+pub fn training_info(state: State<'_, AppState>) -> training::TrainingInfo {
+    training::info(&state)
+}
+
+/// Save the crop of every photo confirmed so far.
+#[tauri::command]
+pub async fn training_save_all(app: AppHandle) -> Result<training::SaveAllResult, String> {
+    blocking(move || training::save_all(&app)).await
 }

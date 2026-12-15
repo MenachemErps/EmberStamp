@@ -2,7 +2,7 @@ import { LitElement, css, html, nothing } from "lit";
 import { api, errorText } from "../services/api";
 import type {
   AiMode, AiProvider, AiSettings, Appearance, DateOrder, EngineOptions, LogInfo, LogLevel, MarksInfo, Settings,
-  SpotEffort, SpotMode, StampSpot,
+  SpotEffort, SpotMode, StampSpot, TrainingInfo, TrainingSettings,
 } from "../services/types";
 import { store } from "../state/store";
 import { SEEDS } from "../theme/theme";
@@ -10,6 +10,8 @@ import { layout, typescale } from "../theme/shared-styles";
 
 type Valued = HTMLElement & { value: string };
 type Switchy = HTMLElement & { selected: boolean };
+
+const NO_TRAINING: TrainingSettings = { enabled: false, folder: null };
 
 export class SettingsPage extends LitElement {
   static properties = {
@@ -21,6 +23,9 @@ export class SettingsPage extends LitElement {
     marksInfo: { state: true },
     logText: { state: true },
     logNote: { state: true },
+    trainingInfo: { state: true },
+    trainingBusy: { state: true },
+    trainingNote: { state: true },
   };
   declare testing: boolean;
   declare testResult: string | null;
@@ -30,6 +35,9 @@ export class SettingsPage extends LitElement {
   declare marksInfo: MarksInfo | null;
   declare logText: string;
   declare logNote: string | null;
+  declare trainingInfo: TrainingInfo | null;
+  declare trainingBusy: boolean;
+  declare trainingNote: string | null;
   private unsub?: () => void;
 
   constructor() {
@@ -42,6 +50,9 @@ export class SettingsPage extends LitElement {
     this.marksInfo = null;
     this.logText = "";
     this.logNote = null;
+    this.trainingInfo = null;
+    this.trainingBusy = false;
+    this.trainingNote = null;
   }
   connectedCallback() {
     super.connectedCallback();
@@ -49,6 +60,7 @@ export class SettingsPage extends LitElement {
     // Spots can change elsewhere (Review); show what the app has now.
     void api.getSettings().then((s) => store.applySettings(s)).catch(() => undefined);
     void this.refreshLog();
+    void this.refreshTraining();
   }
   disconnectedCallback() {
     this.unsub?.();
@@ -154,6 +166,101 @@ export class SettingsPage extends LitElement {
     } catch (e) {
       store.fail(e);
     }
+  }
+
+  // ---- teaching the reader (stamp crops for train_stamps.py)
+  private async refreshTraining() {
+    try {
+      this.trainingInfo = await api.trainingInfo();
+    } catch {
+      /* a courtesy count; the card works without it */
+    }
+  }
+
+  private async saveTraining(patch: Partial<TrainingSettings>) {
+    const s = store.settings;
+    if (!s) return;
+    await store.saveSettings({ ...s, training: { ...(s.training ?? NO_TRAINING), ...patch } });
+    void this.refreshTraining();
+  }
+
+  private async chooseTrainingFolder(): Promise<string | null> {
+    const f = await api.pickFolder("Choose a folder for the training crops (labels.csv goes here)");
+    if (f) await this.saveTraining({ folder: f });
+    return f;
+  }
+
+  private async switchTraining(ev: Event) {
+    const sw = ev.target as Switchy;
+    const on = sw.selected;
+    const t = store.settings?.training ?? NO_TRAINING;
+    if (on && !t.folder) {
+      // Nowhere to save yet: ask first, and stay off if you cancel.
+      const f = await api.pickFolder("Choose a folder for the training crops (labels.csv goes here)");
+      if (!f) {
+        sw.selected = false;
+        return;
+      }
+      await this.saveTraining({ enabled: true, folder: f });
+      this.trainingNote = "On. Every date you confirm now saves its stamp crop to that folder.";
+      return;
+    }
+    await this.saveTraining({ enabled: on });
+    this.trainingNote = on ? "On. Every date you confirm now saves its stamp crop to that folder." : null;
+  }
+
+  private async saveAllTraining() {
+    if (this.trainingBusy) return;
+    this.trainingBusy = true;
+    this.trainingNote = "Saving the crop of every confirmed photo - this reads each scan again, so it takes a while…";
+    try {
+      this.trainingNote = (await api.trainingSaveAll()).message;
+    } catch (e) {
+      this.trainingNote = errorText(e);
+    } finally {
+      this.trainingBusy = false;
+      void this.refreshTraining();
+    }
+  }
+
+  private renderTraining(s: Settings) {
+    const t = s.training ?? NO_TRAINING;
+    const info = this.trainingInfo;
+    return html`<div class="card">
+      <h2 class="title-large">Teach the reader</h2>
+      <div class="body-medium muted">
+        Save the stamp of every photo you confirm, cut out the way the reader sees it, with its date - in the
+        <code>labels.csv</code> layout <code>train_stamps.py</code> reads. Train with
+        <code>python train_stamps.py --real "&lt;that folder&gt;" --out stampnet_out_v2</code>.
+      </div>
+      <div class="opt">
+        <div class="text">
+          <div class="body-large">Save stamp crops when I confirm a date</div>
+          <div class="body-medium muted">Off by default. Runs in the background; your scans are only read. A crop where the reader read a different date than the one you confirmed gets a <b>?</b>, so training leaves it out until you look (it may be cut from the wrong spot).</div>
+        </div>
+        <md-switch ?selected=${t.enabled} @change=${(ev: Event) => void this.switchTraining(ev)}></md-switch>
+      </div>
+      <div class="opt">
+        <div class="text">
+          <div class="body-large">Folder</div>
+          <div class="body-medium muted">${t.folder ? html`<code>${t.folder}</code>` : "Not chosen yet."}
+            Rows already in its labels.csv (your older crops) are kept.</div>
+        </div>
+        <md-outlined-button @click=${() => void this.chooseTrainingFolder()}><md-icon slot="icon">folder_open</md-icon>Choose</md-outlined-button>
+      </div>
+      <div class="row" style="padding-top:12px">
+        <md-outlined-button ?disabled=${!t.enabled || !t.folder || this.trainingBusy} @click=${() => void this.saveAllTraining()}
+          title="For photos you confirmed before switching this on">
+          <md-icon slot="icon">library_add</md-icon>Save all confirmed now
+        </md-outlined-button>
+        ${t.folder ? html`<md-text-button @click=${() => void api.reveal(t.folder ?? "").catch((e) => store.fail(e))}>Open folder</md-text-button>` : nothing}
+        ${this.trainingBusy ? html`<md-circular-progress indeterminate style="--md-circular-progress-size:24px"></md-circular-progress>` : nothing}
+      </div>
+      ${this.trainingNote ? html`<div class="body-medium" style="padding-top:8px">${this.trainingNote}</div>` : nothing}
+      ${info && info.folder
+        ? html`<div class="body-medium muted" style="padding-top:8px">labels.csv has ${info.rows} stamp${info.rows === 1 ? "" : "s"}${info.unsure ? `, ${info.unsure} marked ? to look at` : ""}.</div>`
+        : nothing}
+    </div>`;
   }
 
   // ---- troubleshooting
@@ -372,6 +479,8 @@ export class SettingsPage extends LitElement {
             </div>
           </div>
         </div>
+
+        ${this.renderTraining(s)}
 
         ${this.renderTroubleshooting(s)}
 

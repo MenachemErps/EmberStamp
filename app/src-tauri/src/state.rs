@@ -116,6 +116,12 @@ impl PhotoRecord {
 /// was loaded before a spot was learned would otherwise wipe it.
 const SPOTS_FILE: &str = "spots.json";
 
+/// Decoded scans kept for Review: at most this many...
+const CACHE_MAX: usize = 4;
+/// ...and at most about this much memory. A 4x6 scanned at 1200 dpi is over 100 MB decoded, so four
+/// of those alone were close to half a gigabyte. The photo on screen is always kept.
+const CACHE_BYTES: usize = 300 * 1024 * 1024;
+
 fn load_spots(dir: &Path) -> Vec<StampSpot> {
     std::fs::read_to_string(dir.join(SPOTS_FILE))
         .ok()
@@ -132,7 +138,7 @@ pub struct AppState {
     pub scanning: AtomicBool,
     pub cancel: AtomicBool,
     pub ai_calls: AtomicU32,
-    /// A few recently decoded scans, so moving around in Review is quick.
+    /// A few recently decoded scans, so moving around in Review is quick (see [`CACHE_BYTES`]).
     pub image_cache: Mutex<Vec<(usize, Arc<RgbImage>)>>,
 }
 
@@ -202,7 +208,8 @@ impl AppState {
         if let Ok(mut cache) = self.image_cache.lock() {
             cache.retain(|(i, _)| *i != id);
             cache.push((id, img.clone()));
-            while cache.len() > 4 {
+            let bytes = |c: &Vec<(usize, Arc<RgbImage>)>| c.iter().map(|(_, im)| im.as_raw().len()).sum::<usize>();
+            while cache.len() > 1 && (cache.len() > CACHE_MAX || bytes(&cache) > CACHE_BYTES) {
                 cache.remove(0);
             }
         }

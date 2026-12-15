@@ -31,6 +31,8 @@ fn main() {
             commands::settings::clear_log,
             commands::settings::open_log_folder,
             commands::settings::marks_info,
+            commands::settings::training_info,
+            commands::settings::training_save_all,
             commands::spots::remember_spot,
             commands::spots::learn_spots,
             commands::spots::update_spots,
