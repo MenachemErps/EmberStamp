@@ -15,6 +15,7 @@
 //! 4. **A better read** ([`second_pass`]): photos the reader was unsure of are read again with their
 //!    confident neighbours' stamp texts as hints (`EngineOptions::date_hints`, see `ember_core::constrain`).
 //!    The hints only help where the picture itself gives some evidence, and never overturn a clear reading.
+//!    A photo is only changed (and marked `hinted`) when the hints actually changed its reading.
 //!
 //! Evidence has to be independent: what a photo offers its neighbours is what the *reader* made of its own
 //! stamp, on its own - not a date that hints, a swap, a brightened copy or the AI helped choose (that would be
@@ -151,6 +152,22 @@ pub fn hints_for(i: usize, recs: &[PhotoRecord]) -> Vec<String> {
     out
 }
 
+/// Did the neighbours' dates actually change what was read? True only when the new reading's date is one
+/// of the hinted dates AND it differs from the photo's earlier reading (a different date, or the same date
+/// read with clearly more confidence). A re-read that comes out the same as before changes nothing - the
+/// photo is not marked as helped, so it keeps counting as independent evidence.
+/// `old` and `new` are (date, confidence) of the best reading before and after.
+fn hints_changed_reading(old: Option<(Option<String>, f32)>, new: Option<(Option<String>, f32)>, hint_dates: &[String]) -> bool {
+    let Some((Some(nd), nc)) = new else { return false };
+    if !hint_dates.iter().any(|h| *h == nd) {
+        return false;
+    }
+    match old {
+        Some((od, oc)) => od.as_deref() != Some(nd.as_str()) || nc > oc + 0.01,
+        None => true,
+    }
+}
+
 /// Work out, for every photo, how many neighbours agree with it, whether a day/month swap matches the
 /// neighbours better, and whether an unread photo can be offered a date. Returns the indices that changed.
 ///
@@ -278,7 +295,7 @@ pub fn refresh(app: &AppHandle) {
 }
 
 /// Read the photos the reader was unsure of again, with their solid neighbours' stamp texts as hints. A photo
-/// is only changed when the hints actually produced its date; it is then marked `hinted` and stays "check".
+/// is only changed when the hints actually changed its reading; it is then marked `hinted` and stays "check".
 /// Returns how many photos were changed.
 pub fn second_pass(app: &AppHandle) -> usize {
     let state = app.state::<AppState>();
@@ -317,6 +334,7 @@ pub fn second_pass(app: &AppHandle) -> usize {
             return;
         }
         let path = snapshot[id].path.clone();
+        let old_best = snapshot[id].analysis.as_ref().and_then(|a| a.best.as_ref()).map(|b| (b.date.clone(), b.confidence));
         let Ok(img) = ember_core::load_rgb(Path::new(&path)) else { return };
         let mut opts = settings.engine.clone();
         opts.date_hints = hints.clone();
@@ -325,11 +343,14 @@ pub fn second_pass(app: &AppHandle) -> usize {
         if logger::enabled(1) && !notes.is_empty() {
             logger::write(1, &format!("photo #{id} read again with its neighbours' dates:\n{}", notes.join("\n")));
         }
-        // Only when the hints produced the date.
-        let used = analysis.best.as_ref().map_or(false, |b| {
-            b.date.is_some() && hints.iter().any(|h| ember_core::stampnet::tidy(h) == ember_core::stampnet::tidy(&b.text))
-        });
-        if !used {
+        // The dates the neighbours gave, as the reader would understand their texts.
+        let hint_dates: Vec<String> = hints
+            .iter()
+            .filter_map(|h| ember_core::date_parse::parse(&ember_core::stampnet::tidy(h), &opts).into_iter().next())
+            .map(|c| iso(c.date))
+            .collect();
+        let new_best = analysis.best.as_ref().map(|b| (b.date.clone(), b.confidence));
+        if !hints_changed_reading(old_best, new_best, &hint_dates) {
             return;
         }
         let updated = state.update_record(id, |r| {
@@ -621,5 +642,28 @@ mod tests {
         let mut no = r.clone();
         no.status = ReviewStatus::Ok;
         assert!(!eligible_to_confirm(&no));
+    }
+
+    fn d(s: &str, c: f32) -> Option<(Option<String>, f32)> {
+        Some((Some(s.to_string()), c))
+    }
+
+    #[test]
+    fn neighbours_only_count_when_they_actually_changed_the_reading() {
+        let hints = vec![A.to_string()];
+        // nothing read before, now the hinted date: they produced it
+        assert!(hints_changed_reading(None, d(A, 0.5), &hints));
+        assert!(hints_changed_reading(Some((None, 0.0)), d(A, 0.5), &hints));
+        // a different date than before, and the hinted one
+        assert!(hints_changed_reading(d(B, 0.3), d(A, 0.5), &hints));
+        // the same date with clearly more confidence: they firmed it up
+        assert!(hints_changed_reading(d(A, 0.30), d(A, 0.70), &hints));
+        // the same reading as before: they changed nothing, so the photo stays independent evidence
+        assert!(!hints_changed_reading(d(A, 0.40), d(A, 0.40), &hints));
+        assert!(!hints_changed_reading(d(A, 0.40), d(A, 0.405), &hints));
+        // a date the neighbours did not have, or no date at all
+        assert!(!hints_changed_reading(d(A, 0.3), d(B, 0.9), &hints));
+        assert!(!hints_changed_reading(d(A, 0.3), Some((None, 0.0)), &hints));
+        assert!(!hints_changed_reading(d(A, 0.3), None, &hints));
     }
 }

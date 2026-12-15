@@ -23,7 +23,8 @@
 //! 3. **It must be likely enough**: a date that is not the reader's own top text needs a probability of at
 //!    least 4% and a tenth of the top text's. Otherwise the answer is *no date*, and [`Why`] says what the
 //!    reader saw and, when it was a date outside the range, which one.
-//! 4. **It is never trusted like a plain reading**: a corrected reading is capped at a confidence of 0.5.
+//! 4. **It never skips review**: a corrected reading is capped at a confidence of 0.29, below the lowest value
+//!    the "sure enough to skip review" setting allows (30%), so however that setting is chosen it waits for you.
 //!
 //! Neighbours. A roll is mostly shot on a few days, so a reading that equals a neighbour's date is more likely
 //! than one that does not. Each neighbour multiplies its date's weight by 4 (at most 3 neighbours count), but
@@ -44,8 +45,8 @@ use std::collections::{HashMap, HashSet};
 const TAU: f64 = 0.04;
 /// ...and at least this share of the top text's probability.
 const REL_TO_TOP: f64 = 0.10;
-/// A corrected reading never claims more than this.
-const CONSTRAINED_CAP: f32 = 0.5;
+/// A corrected reading never claims more than this - under the lowest "sure enough to skip review" setting.
+const CONSTRAINED_CAP: f32 = 0.29;
 /// A neighbour's date needs at least this much evidence in the picture itself.
 const HINT_MIN_P: f64 = 0.02;
 /// A reading helped by neighbours never claims more than this.
@@ -592,7 +593,8 @@ mod tests {
         assert_eq!(outcome, Outcome::Constrained);
         assert_eq!(read.text, "7 4 '03");
         assert_eq!(date(&read).as_deref(), Some("2003-07-04"));
-        assert!(read.confidence >= 0.04 && read.confidence <= 0.5, "{}", read.confidence);
+        // never enough to skip review, whatever the "sure enough" setting is (its lowest value is 0.30)
+        assert!(read.confidence >= 0.04 && read.confidence <= 0.29, "{}", read.confidence);
     }
 
     #[test]

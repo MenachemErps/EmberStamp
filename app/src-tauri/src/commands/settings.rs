@@ -1,6 +1,6 @@
 use super::blocking;
 use crate::services::settings_store::{AiSettings, Settings};
-use crate::services::{ai, logger, marks, training};
+use crate::services::{ai, consensus, logger, marks, training};
 use crate::state::AppState;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -11,18 +11,23 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> Result<Settings, String> {
+pub fn save_settings(app: AppHandle, state: State<'_, AppState>, mut settings: Settings) -> Result<Settings, String> {
     // The remembered stamp spots are kept by the app itself (see state.rs). The screen's copy may be
     // older than they are, so whatever it sends back for them is ignored.
     settings.engine.spots.clear();
     settings.save(&state.config_dir)?;
     let level = settings.log_level;
+    let neighbors_changed = state.settings.lock().map(|s| s.neighbors != settings.neighbors).unwrap_or(false);
     if let Ok(mut s) = state.settings.lock() {
         *s = settings;
     }
     logger::set_level(level);
     let now = state.settings();
     logger::note(1, || format!("settings saved: {}", ember_core::diag::options_text(&now.engine)));
+    // Switching neighbouring photos on or off takes effect at once (their notes and suggestions appear or go).
+    if neighbors_changed {
+        consensus::refresh(&app);
+    }
     Ok(now)
 }
 
