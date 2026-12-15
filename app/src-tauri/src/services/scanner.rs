@@ -107,7 +107,8 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
     let mut pending = None;
     match ember_core::load_rgb(Path::new(&rec.path)) {
         Ok(img) => {
-            let analysis = ember_core::analyze_image(&img, &settings.engine);
+            // `enhanced` is set only when the optional brightened read (off by default) found the date.
+            let (analysis, enhanced) = ember_core::analyze_image_ex(&img, &settings.engine);
             // Always take the notes the engine left on this thread: worker threads are reused, so
             // notes left behind (the log can be switched off mid-scan) would pile up and land in
             // the next photo's block.
@@ -127,6 +128,7 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
                 );
             }
             rec.analysis = Some(analysis);
+            rec.enhanced = enhanced;
             rec.error = None;
             if decide::wants_ai(&rec, &settings) {
                 if batch {
@@ -159,6 +161,7 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
         Err(e) => {
             logger::write(1, &format!("photo #{id} \"{}\" could not be opened: {e}", rec.name));
             rec.error = Some(e.to_string());
+            rec.enhanced = None;
         }
     }
     decide::apply(&mut rec, &settings);
