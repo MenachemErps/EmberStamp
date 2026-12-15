@@ -27,12 +27,19 @@
 //! [`engine::read_marked`] reads a box you drew much harder (several sizes, looser thresholds); the
 //! finder's box is read the same way. A stamp is only ever read facing outward from the nearest edge.
 //!
-//! `analyze_image` and `analyze_path` below are the spot-aware ones; `engine::analyze_image` is the
-//! plain search they fall back to. [`diag`] collects a plain-language trace of what they did, for the
-//! app's log, when the app turns it on.
+//! [`boost`] wraps steps 0-7 and [`engine::read_marked`]: when they end with no date they are sure of,
+//! it looks again with [`dots::find_rows`], which proposes rows of dots or dashes from how the ink is
+//! built rather than how much there is (so a faint dot-matrix stamp, or one beside a red sleeve, is
+//! still proposed) and has the trained reader read each. It can only add a "check", never an "ok".
+//!
+//! `analyze_image`, `analyze_path` and `read_marked` below are [`boost`]'s; `engine::analyze_image` is
+//! the plain search under them, and [`spot`] the spot-aware one in between. [`diag`] collects a
+//! plain-language trace of what they did, for the app's log, when the app turns it on.
 
+pub mod boost;
 pub mod date_parse;
 pub mod diag;
+pub mod dots;
 pub mod engine;
 pub mod exif;
 pub mod export;
@@ -46,6 +53,6 @@ pub mod spot;
 pub mod stamp_map;
 pub mod stampnet;
 
-pub use engine::{load_rgb, outward_rotation, read_area, read_marked, upright_crop, view_enhance};
+pub use boost::{analyze_image, analyze_path, read_marked};
+pub use engine::{load_rgb, outward_rotation, read_area, upright_crop, view_enhance};
 pub use model::*;
-pub use spot::{analyze_image, analyze_path};
