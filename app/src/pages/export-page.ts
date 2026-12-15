@@ -64,6 +64,8 @@ export class ExportPage extends LitElement {
   private async go() {
     const o = this.opts;
     if (!o) return;
+    // One save at a time, and not while a folder is being read (the list of photos is replaced).
+    if (store.exporting || store.scanning) return;
     if (!o.inPlace && !o.outputDir) return this.chooseOut();
     try {
       store.exporting = true;
@@ -80,10 +82,18 @@ export class ExportPage extends LitElement {
   render() {
     const o = this.opts;
     if (!o) return html``;
-    const ready = store.records.filter((r) => r && r.date && (r.status === "ok" || r.status === "confirmed")).length;
-    const unchecked = store.records.filter((r) => r && r.date && r.status === "check").length;
+    let ready = 0;
+    let unchecked = 0;
+    let turned = 0;
+    for (const r of store.records) {
+      if (!r || !r.date) continue;
+      const done = r.status === "ok" || r.status === "confirmed";
+      const check = r.status === "check";
+      if (done) ready++;
+      if (check) unchecked++;
+      if (r.rotation % 360 !== 0 && (done || (this.includeUnchecked && check))) turned++;
+    }
     const n = ready + (this.includeUnchecked ? unchecked : 0);
-    const turned = store.records.filter((r) => r && r.date && r.rotation % 360 !== 0 && (r.status === "ok" || r.status === "confirmed" || (this.includeUnchecked && r.status === "check"))).length;
     const p = store.exportProgress;
     const sum = store.exportSummary;
     return html`<div class="page">
@@ -97,7 +107,7 @@ export class ExportPage extends LitElement {
           <div class="folder">
             <md-icon>${o.inPlace ? "edit_document" : "drive_folder_upload"}</md-icon>
             <span class="path body-large">${o.inPlace ? "Change the originals (each is backed up in a .emberstamp-backups folder first)" : o.outputDir ?? html`<span class="muted">Choose a folder for the copies</span>`}</span>
-            <md-filled-tonal-button @click=${this.chooseOut}>Choose</md-filled-tonal-button>
+            <md-filled-tonal-button ?disabled=${store.exporting} @click=${this.chooseOut}>Choose</md-filled-tonal-button>
           </div>
           <div class="opt">
             <div class="text"><div class="body-large">File names</div><div class="body-medium muted">Keep the scan's name, or put the date first so files sort by date.</div></div>
@@ -128,14 +138,15 @@ export class ExportPage extends LitElement {
             <md-checkbox ?checked=${this.includeUnchecked} @change=${(e: Event) => (this.includeUnchecked = (e.target as HTMLInputElement).checked)}></md-checkbox>
             Also save ${unchecked} photo${unchecked === 1 ? "" : "s"} still marked "check"
           </label>
-          <md-filled-button ?disabled=${store.exporting || n === 0} @click=${this.go}>
+          <md-filled-button ?disabled=${store.exporting || store.scanning || n === 0} @click=${this.go}
+            title=${store.scanning ? "Wait for the folder to finish reading" : ""}>
             <md-icon slot="icon">save</md-icon>Save ${n} photo${n === 1 ? "" : "s"}
           </md-filled-button>
           ${store.exporting && p ? html`<md-linear-progress .value=${p.done / Math.max(1, p.total)}></md-linear-progress>
             <div class="body-small muted">${p.done} / ${p.total}</div>` : nothing}
           ${sum
             ? html`<div class="body-large">${sum.written} saved${sum.failed ? html`, <span class="err">${sum.failed} failed</span>` : ""}${sum.withNotes ? `, ${sum.withNotes} with notes` : ""}</div>
-                ${sum.outputDir ? html`<md-outlined-button @click=${() => api.reveal(sum.outputDir ?? "")}><md-icon slot="icon">folder_open</md-icon>Open folder</md-outlined-button>` : nothing}
+                ${sum.outputDir ? html`<md-outlined-button @click=${() => void api.reveal(sum.outputDir ?? "").catch((e) => store.fail(e))}><md-icon slot="icon">folder_open</md-icon>Open folder</md-outlined-button>` : nothing}
                 <div>
                   ${sum.results.filter((r) => r.error || r.note).slice(0, 50).map(
                     (r) => html`<div class="result body-small"><b>${r.source.split(/[\\/]/).pop()}</b>

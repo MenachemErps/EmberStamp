@@ -6,24 +6,33 @@ import { layout, typescale } from "../theme/shared-styles";
 
 /** Choose a folder, start reading, watch it go. */
 export class ScanPage extends LitElement {
-  static properties = { folder: { state: true }, recursive: { state: true } };
+  static properties = { folder: { state: true }, recursive: { state: true }, starting: { state: true } };
   declare folder: string | null;
   declare recursive: boolean;
+  declare starting: boolean;
   private unsub?: () => void;
 
   constructor() {
     super();
     this.folder = null;
     this.recursive = false;
+    this.starting = false;
+  }
+
+  /** Start from the folder you read last time. */
+  private takeLastFolder() {
+    if (this.folder == null && store.settings?.lastFolder) {
+      this.folder = store.settings.lastFolder;
+      this.recursive = store.settings.recursive;
+    }
   }
 
   connectedCallback() {
     super.connectedCallback();
+    // Coming back to this page sends no change, so look now as well as on every change.
+    this.takeLastFolder();
     this.unsub = store.subscribe(() => {
-      if (this.folder == null && store.settings?.lastFolder) {
-        this.folder = store.settings.lastFolder;
-        this.recursive = store.settings.recursive;
-      }
+      this.takeLastFolder();
       this.requestUpdate();
     });
   }
@@ -75,18 +84,34 @@ export class ScanPage extends LitElement {
 
   private async start() {
     if (!this.folder) return this.choose();
+    // A double click would otherwise ask twice (the second is refused, with an error message).
+    if (this.starting || store.scanning) return;
+    this.starting = true;
     try {
       const n = await api.startScan(this.folder, this.recursive);
       if (n === 0) store.toast("No pictures (JPEG, PNG, TIFF, BMP, WebP) in that folder");
     } catch (e) {
       store.fail(e);
+    } finally {
+      this.starting = false;
     }
+  }
+
+  /** The last 12 photos read so far, newest first (walks back from the end, so a big folder costs
+   *  nothing extra on every redraw). */
+  private recent() {
+    const out = [];
+    for (let i = store.records.length - 1; i >= 0 && out.length < 12; i--) {
+      const r = store.records[i];
+      if (r && r.status !== "pending") out.push(r);
+    }
+    return out;
   }
 
   render() {
     const p = store.progress;
     const pct = p.total ? p.done / p.total : 0;
-    const recent = store.records.filter((r) => r && r.status !== "pending").slice(-12).reverse();
+    const recent = this.recent();
     const ai = store.settings?.ai;
     return html`<div class="page">
       <div class="page-header">
@@ -115,8 +140,9 @@ export class ScanPage extends LitElement {
             ? html`<span class="body-medium muted"><md-icon class="icon-inline">auto_awesome</md-icon> AI helper on (${ai.mode === "always" ? "every photo" : "when unsure"})</span>`
             : nothing}
           ${store.scanning
-            ? html`<md-outlined-button @click=${() => api.cancelScan()}><md-icon slot="icon">stop</md-icon>Stop</md-outlined-button>`
-            : html`<md-filled-button @click=${this.start}><md-icon slot="icon">play_arrow</md-icon>Start reading</md-filled-button>`}
+            ? html`<md-outlined-button @click=${() => void api.cancelScan().catch((e) => store.fail(e))}><md-icon slot="icon">stop</md-icon>Stop</md-outlined-button>`
+            : html`<md-filled-button ?disabled=${this.starting || store.exporting} @click=${this.start}
+                title=${store.exporting ? "Wait for the dated copies to finish saving" : ""}><md-icon slot="icon">play_arrow</md-icon>Start reading</md-filled-button>`}
         </div>
         ${store.scanning || p.total
           ? html`<md-linear-progress .value=${pct} ?indeterminate=${store.scanning && p.done === 0}></md-linear-progress>

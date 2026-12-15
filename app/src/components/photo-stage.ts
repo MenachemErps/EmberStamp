@@ -1,4 +1,4 @@
-import { LitElement, css, html, svg, nothing } from "lit";
+import { LitElement, css, html, svg, nothing, type PropertyValues } from "lit";
 import type { PhotoRecord, Preview, Rect } from "../services/types";
 
 /**
@@ -24,6 +24,18 @@ export class PhotoStage extends LitElement {
     this.preview = null;
     this.marking = false;
     this.drag = null;
+  }
+
+  /** A box half-drawn when marking is cancelled (Esc) or the photo changes is thrown away, so it
+   *  can never be read against the wrong photo. */
+  protected willUpdate(changed: PropertyValues<this>) {
+    if (this.drag && (changed.has("marking") || changed.has("preview")) && (!this.marking || changed.has("preview"))) {
+      this.drag = null;
+    }
+    if (this.drag && changed.has("record")) {
+      const before = changed.get("record") as PhotoRecord | null | undefined;
+      if (before && this.record && (before.id !== this.record.id || before.path !== this.record.path)) this.drag = null;
+    }
   }
 
   static styles = css`
@@ -62,7 +74,7 @@ export class PhotoStage extends LitElement {
   }
 
   private down(ev: PointerEvent) {
-    if (!this.marking) return;
+    if (!this.marking || ev.button !== 0) return;
     const p = this.toImage(ev);
     if (!p) return;
     (ev.currentTarget as Element).setPointerCapture(ev.pointerId);
@@ -75,10 +87,11 @@ export class PhotoStage extends LitElement {
     if (p) this.drag = { ...this.drag, x1: p.x, y1: p.y };
   }
 
-  private up() {
+  private up(ev: PointerEvent) {
     if (!this.drag) return;
     const d = this.drag;
     this.drag = null;
+    if (ev.type === "pointercancel" || !this.marking) return;
     const rect: Rect = {
       x: Math.round(Math.min(d.x0, d.x1)),
       y: Math.round(Math.min(d.y0, d.y1)),

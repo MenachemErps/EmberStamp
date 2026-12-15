@@ -21,10 +21,17 @@ pub fn list_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for e in entries.flatten() {
             let p = e.path();
-            if p.is_dir() {
-                if recursive {
+            // The kind of the entry itself: a link to a folder is not followed, so a link that
+            // points back up the tree cannot make the walk go round for ever.
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                let backups = p.file_name().map(|n| n.to_string_lossy().contains(".emberstamp-")).unwrap_or(false);
+                if recursive && !backups {
                     stack.push(p);
                 }
+                continue;
+            }
+            if !(kind.is_file() || (kind.is_symlink() && p.is_file())) {
                 continue;
             }
             let ok = p
@@ -101,9 +108,11 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
     match ember_core::load_rgb(Path::new(&rec.path)) {
         Ok(img) => {
             let analysis = ember_core::analyze_image(&img, &settings.engine);
+            // Always take the notes the engine left on this thread: worker threads are reused, so
+            // notes left behind (the log can be switched off mid-scan) would pile up and land in
+            // the next photo's block.
+            let notes = ember_core::diag::take();
             if logger::enabled(1) {
-                // The notes the engine left on this thread while it worked on this photo.
-                let notes = ember_core::diag::take();
                 logger::write(
                     1,
                     &format!(
@@ -182,6 +191,7 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
 }
 
 /// Analyse one record (and ask the AI about it on its own if wanted). Blocking.
+#[allow(dead_code)]
 pub fn process(app: &AppHandle, id: usize) -> Result<PhotoRecord, String> {
     analyse(app, id, false).map(|(r, _)| r)
 }
@@ -235,7 +245,11 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
     let files = list_images(&folder, recursive);
     let total = files.len();
     {
-        let mut recs = state.records.lock().map_err(|_| "busy".to_string())?;
+        let Ok(mut recs) = state.records.lock() else {
+            // Without this the app would think a scan is running for ever and refuse every new one.
+            state.scanning.store(false, Ordering::SeqCst);
+            return Err("busy".into());
+        };
         *recs = files.into_iter().enumerate().map(|(i, p)| PhotoRecord::new(i, p)).collect();
     }
     if let Ok(mut c) = state.image_cache.lock() {
@@ -296,9 +310,25 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
                 Progress { done: n, total, ai_calls: state.ai_calls.load(Ordering::SeqCst) },
             );
         };
+        // A photo that makes the engine panic must not take the whole scan with it (the app would
+        // then think it is still scanning until restarted).
+        let guarded = |id: usize| {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(id))).is_err() {
+                logger::write(1, &format!("photo #{id}: reading it failed unexpectedly; it was skipped"));
+                let _ = state.update_record(id, |r| {
+                    r.error = Some("reading this scan failed unexpectedly".into());
+                    r.status = ReviewStatus::Error;
+                });
+                if let Ok(r) = state.record(id) {
+                    let _ = app2.emit("scan-item", &r);
+                }
+                let n = (done.fetch_add(1, Ordering::SeqCst) + 1).min(total);
+                let _ = app2.emit("scan-progress", Progress { done: n, total, ai_calls: state.ai_calls.load(Ordering::SeqCst) });
+            }
+        };
         match pool {
-            Ok(p) => p.install(|| (0..total).into_par_iter().for_each(|id| work(id))),
-            Err(_) => (0..total).for_each(|id| work(id)),
+            Ok(p) => p.install(|| (0..total).into_par_iter().for_each(|id| guarded(id))),
+            Err(_) => (0..total).for_each(|id| guarded(id)),
         }
         let rest = std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()));
         if !state.cancel.load(Ordering::SeqCst) {

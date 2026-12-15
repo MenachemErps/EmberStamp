@@ -59,6 +59,9 @@ export class ReviewPage extends LitElement {
 
   private unsub?: () => void;
   private loadedId: number | null = null;
+  /** The file the pictures on screen are of. Ids restart at 0 for every folder read, so the id
+   *  alone could keep showing the last folder's photo. */
+  private loadedPath = "";
   private loadedKey = "";
   private token = 0;
   private loadTimer = 0;
@@ -100,6 +103,7 @@ export class ReviewPage extends LitElement {
     this.views = null;
     // Coming back must load the pictures again.
     this.loadedId = null;
+    this.loadedPath = "";
     super.disconnectedCallback();
   }
 
@@ -119,8 +123,9 @@ export class ReviewPage extends LitElement {
     }
     if (sel) {
       const key = `${sel.id}|${sel.analysis?.best?.stamp?.x ?? "-"}|${sel.analysis?.best?.text ?? ""}|${sel.status}`;
-      if (sel.id !== this.loadedId) {
+      if (sel.id !== this.loadedId || sel.path !== this.loadedPath) {
         this.loadedId = sel.id;
+        this.loadedPath = sel.path;
         this.loadedKey = key;
         this.draft = sel.date ?? "";
         this.note = null;
@@ -221,7 +226,7 @@ export class ReviewPage extends LitElement {
     if (!sel) return;
     const typed = this.draft.trim();
     if (typed && typed !== sel.date) {
-      const iso = normalizeDate(typed);
+      const iso = normalizeDate(typed, store.settings?.engine.dateOrder ?? "auto");
       if (!iso) return store.toast(`"${typed}" is not a date - try 1998-07-15 or 7 15 98`);
       return this.act("Saving", () => api.setDate(sel.id, iso), true);
     }
@@ -525,7 +530,7 @@ export class ReviewPage extends LitElement {
           <div class="big-date">${pretty(sel.date)}</div>
           ${note ? html`<div class="note ${note.error ? "error" : ""}" role="status">${note.text}</div>` : nothing}
           ${sel.error ? html`<div class="body-medium" style="color:var(--md-sys-color-error)">${sel.error}</div>` : nothing}
-          <md-outlined-text-field label="Date" placeholder="1998-07-15 or 7 15 98" .value=${this.draft}
+          <md-outlined-text-field label="Date" placeholder=${store.settings?.engine.dateOrder === "dmy" ? "1998-07-15 or 15 7 98" : "1998-07-15 or 7 15 98"} .value=${this.draft}
             supporting-text="Enter saves and moves on"
             @input=${(e: Event) => (this.draft = (e.target as HTMLInputElement).value)}>
             <md-icon slot="leading-icon">event</md-icon>
