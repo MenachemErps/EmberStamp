@@ -48,6 +48,8 @@ fn main() {
             commands::review::ai_read,
             commands::review::set_date,
             commands::review::confirm,
+            commands::review::confirm_agreeing,
+            commands::review::reread_with_neighbors,
             commands::review::set_rotation,
             commands::review::auto_rotate,
             commands::review::auto_rotate_all,

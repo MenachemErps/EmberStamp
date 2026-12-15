@@ -201,11 +201,12 @@ mod tests {
 
     #[test]
     fn a_sure_ai_wins_over_the_stamp_when_the_camera_was_on_its_side() {
-        // stamp says 90; the AI is sure of 0 or 180?? 180 is the half turn (below); 0 and 180+90... check the quarter turns
+        // With the stamp at 90 the scene is upright at 90 (camera level) or at a quarter turn either side of
+        // that: 0 or 180. (270 would be the half turn - see the next test.)
         let d = reconcile(Some(90), turn(0, true)).unwrap();
         assert_eq!((d.rotation, d.by, d.why), (0, RotationSource::Ai, Why::AiVertical));
-        let d = reconcile(Some(90), turn(180 + 90, true)).unwrap();
-        assert_eq!((d.rotation, d.by, d.why), (270, RotationSource::Ai, Why::AiVertical));
+        let d = reconcile(Some(90), turn(180, true)).unwrap();
+        assert_eq!((d.rotation, d.by, d.why), (180, RotationSource::Ai, Why::AiVertical));
         let d = reconcile(Some(90), turn(90, true)).unwrap();
         assert_eq!((d.rotation, d.by, d.why), (90, RotationSource::Ai, Why::AiAgreed));
     }
