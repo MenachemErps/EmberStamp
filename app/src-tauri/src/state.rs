@@ -94,6 +94,23 @@ pub struct PhotoRecord {
     /// a check; it is cleared whenever a normal reading replaces it.
     #[serde(default)]
     pub enhanced: Option<String>,
+    /// How many neighbouring photos independently say the same date (see `services/consensus.rs`).
+    #[serde(default)]
+    pub support: u32,
+    /// For a photo with no readable date between two that agree: the date they share (`YYYY-MM-DD`). Only a
+    /// suggestion - `date` stays empty until you use it.
+    #[serde(default)]
+    pub suggested: Option<String>,
+    /// True when `date` is the day/month swap of the reader's first choice, taken because the neighbours have it.
+    #[serde(default)]
+    pub swapped: bool,
+    /// True when the neighbours' stamp texts helped read this photo (a second read with hints). Such a date
+    /// always waits for a check.
+    #[serde(default)]
+    pub hinted: bool,
+    /// A line to show under the date: why there is no date when the reader saw one outside the year range.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 impl PhotoRecord {
@@ -113,6 +130,11 @@ impl PhotoRecord {
             exported_to: None,
             error: None,
             enhanced: None,
+            support: 0,
+            suggested: None,
+            swapped: false,
+            hinted: false,
+            note: None,
         }
     }
 }
