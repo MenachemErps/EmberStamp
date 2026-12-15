@@ -141,6 +141,9 @@ export class ReviewPage extends LitElement {
   }
 
   private async act(label: string, fn: () => Promise<PhotoRecord>, moveOn = false) {
+    // One action at a time. The buttons are greyed out while busy, but keys are not: a held-down or
+    // double-pressed key would otherwise save the same photo twice and then move on twice, skipping one.
+    if (this.busy) return;
     const sel = store.selected;
     if (!sel) return;
     const idx = this.list.findIndex((r) => r.id === sel.id);
@@ -169,13 +172,24 @@ export class ReviewPage extends LitElement {
     return this.act("Saving", () => api.confirm(sel.id), true);
   }
 
+  /** The date of the nearest earlier photo in the folder that has one (whatever filter is showing). */
   private sameAsPrevious() {
+    if (this.busy) return;
     const sel = store.selected;
     if (!sel) return;
     const prev = [...store.records].filter((r) => r && r.id < sel.id && r.date).pop();
     if (!prev?.date) return store.toast("No earlier photo has a date yet");
     const d = prev.date;
-    return this.act("Saving", () => api.setDate(sel.id, d), true);
+    return this.act(
+      "Saving",
+      async () => {
+        const rec = await api.setDate(sel.id, d);
+        // It moves straight on, so say what was used - you never see this photo's date otherwise.
+        store.toast(`${sel.name}: ${pretty(d)} (same as ${prev.name})`);
+        return rec;
+      },
+      true,
+    );
   }
 
   private noDate() {
@@ -261,6 +275,13 @@ export class ReviewPage extends LitElement {
 
   private onKey(e: KeyboardEvent) {
     if (store.page !== "review") return;
+    // Ctrl+B works wherever the focus is - including the date field, which keeps the focus after
+    // you type a date and press Enter (so the next Ctrl+B used to do nothing).
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      if (!e.repeat) void this.sameAsPrevious();
+      return;
+    }
     const path = e.composedPath();
     const inField = path.some((el) => el instanceof HTMLElement && (el.tagName === "INPUT" || el.tagName === "MD-OUTLINED-TEXT-FIELD"));
     if (inField) {
@@ -273,10 +294,7 @@ export class ReviewPage extends LitElement {
       return;
     }
     const k = e.key;
-    if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === "b") {
-      e.preventDefault();
-      void this.sameAsPrevious();
-    } else if (e.ctrlKey || e.metaKey || e.altKey) {
+    if (e.ctrlKey || e.metaKey || e.altKey) {
       return;
     } else if (k === "ArrowDown" || k === "j") {
       e.preventDefault();
@@ -436,7 +454,8 @@ export class ReviewPage extends LitElement {
           </md-outlined-text-field>
           <div class="btns">
             <md-filled-button ?disabled=${!!this.busy} @click=${() => this.confirm()}><md-icon slot="icon">check</md-icon>Confirm</md-filled-button>
-            <md-outlined-button ?disabled=${!!this.busy} @click=${() => this.sameAsPrevious()}><md-icon slot="icon">content_copy</md-icon>Same as before</md-outlined-button>
+            <md-outlined-button ?disabled=${!!this.busy} title="Use the date of the nearest earlier photo that has one (Ctrl+B)"
+              @click=${() => this.sameAsPrevious()}><md-icon slot="icon">content_copy</md-icon>Same as before</md-outlined-button>
             <md-text-button ?disabled=${!!this.busy} @click=${() => this.noDate()}>No date</md-text-button>
           </div>
         </div>
