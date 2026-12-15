@@ -177,6 +177,7 @@ fn apply_area_reading(
         });
     }
     let ai_date = ai_reading.as_ref().and_then(|r| r.date.clone());
+    let was_confirmed = state.record(id).map(|r| r.status == ReviewStatus::Confirmed).unwrap_or(false);
     let rec = state.update_record(id, |r| {
         if let Some(reading) = &reading {
             if let Some(a) = r.analysis.as_mut() {
@@ -203,6 +204,11 @@ fn apply_area_reading(
             r.status = ReviewStatus::Check;
         }
     })?;
+    // A new reading takes the photo out of "confirmed", so the training crop saved when it was
+    // confirmed no longer matches it: take it out again (it is saved afresh when you confirm).
+    if was_confirmed && rec.status != ReviewStatus::Confirmed {
+        training::on_date_set(app, &rec);
+    }
     if stamp_date.is_some() || ai_date.is_some() {
         return Ok(rec);
     }
@@ -277,7 +283,9 @@ pub async fn ai_read(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
         }
         state.update_record(id, |r| {
             r.ai = Some(reading);
-            if r.status == ReviewStatus::Confirmed {
+            // A date you typed or confirmed, or a photo you left undated on purpose, is your decision:
+            // the AI's reading is kept beside it (Review offers it) but does not change it.
+            if matches!(r.status, ReviewStatus::Confirmed | ReviewStatus::Skipped) {
                 return;
             }
             r.status = ReviewStatus::Pending;

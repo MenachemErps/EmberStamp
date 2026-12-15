@@ -9,14 +9,16 @@
 //!
 //! A label is only trusted when it is safe to:
 //! * the reader read this stamp as the date you confirmed -> its own reading is the label (`how=read`);
+//! * the same, but the box it cut is far taller or shorter than a row of digits, so the crop is probably
+//!   loose -> the reading with a `?` in front (`how=loose`);
 //! * otherwise (you typed a different date) the reader may have cut the wrong place, so the label is
 //!   the date in the stamp's order with a `?` in front (`how=check`).
-//!   `train_stamps.py` leaves those out until you delete the `?` after a look.
+//!   `train_stamps.py` leaves `?` rows out until you delete the `?` after a look.
 
 use crate::services::logger;
 use crate::state::{AppState, PhotoRecord, ReviewStatus};
 use chrono::Datelike;
-use ember_core::{upright_crop, EngineOptions, Reading, Rect};
+use ember_core::{upright_crop, Corner, EngineOptions, Reading, Rect};
 use image::{ImageFormat, RgbImage};
 use serde::Serialize;
 use std::path::Path;
@@ -188,7 +190,8 @@ fn save_one(folder: &Path, rec: &PhotoRecord, img: &RgbImage, engine: &EngineOpt
         remove_one(folder, rec)?;
         return Ok(Saved::NoStamp);
     };
-    let (text, how) = label(date, best, engine).ok_or_else(|| format!("{date} is not a date"))?;
+    let print_long = rec.analysis.as_ref().map(|a| a.print_rect.w.max(a.print_rect.h) as f32).unwrap_or(0.0);
+    let (text, how) = label(date, best, engine, print_long).ok_or_else(|| format!("{date} is not a date"))?;
     let crop = cut(img, best.stamp, best.rotation);
     if crop.width() < 8 || crop.height() < 8 {
         return Err("the stamp box is too small to save".into());
@@ -256,15 +259,29 @@ fn usable(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || c == '\'' || c == ' ') && text.split(' ').count() == 3
 }
 
+/// A stamp box far taller or shorter than a row of digits is probably loose (a slid box rather than the
+/// row) or a mismeasure. Training on it teaches the reader a picture it is never given in the app, so
+/// it is held back for a look. A box you drew yourself is always taken as it is.
+fn is_loose(best: &Reading, engine: &EngineOptions, print_long: f32) -> bool {
+    if print_long <= 0.0 || matches!(best.corner, Corner::Custom) {
+        return false;
+    }
+    let expected = print_long * engine.digit_height.clamp(0.005, 0.1);
+    // The row's height is the box's width when the photo had to be turned a quarter to read it upright.
+    let row_h = (if best.rotation == 90 || best.rotation == 270 { best.stamp.w } else { best.stamp.h }) as f32;
+    row_h > 2.5 * expected || row_h < 0.35 * expected
+}
+
 /// The label for a confirmed `date` (`YYYY-MM-DD`) and the stamp the app found, and how sure it is.
-fn label(date: &str, best: &Reading, engine: &EngineOptions) -> Option<(String, &'static str)> {
+/// `print_long` is the long side of the print in pixels (0 when unknown).
+fn label(date: &str, best: &Reading, engine: &EngineOptions, print_long: f32) -> Option<(String, &'static str)> {
     let d = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
     let read = clean(&best.text);
     // The text a stamp prints is the same whichever way its numbers are understood, so a reading that
     // can mean the confirmed date (as read, or with day and month swapped) is the exact label.
     let same = best.date.as_deref() == Some(date) || best.alternatives.iter().any(|a| a == date);
     if same && usable(&read) {
-        return Some((read, "read"));
+        return Some(if is_loose(best, engine, print_long) { (format!("? {read}"), "loose") } else { (read, "read") });
     }
     Some((format!("? {}", build(d, best, engine, &read)), "check"))
 }
@@ -399,26 +416,52 @@ fn upsert_row(folder: &Path, key: &str, row: Option<Vec<String>>) -> Result<bool
 mod tests {
     use super::*;
 
-    fn reading(text: &str, date: Option<&str>, order: Option<&str>, corner: &str) -> Reading {
+    fn reading_box(text: &str, date: Option<&str>, order: Option<&str>, corner: &str, w: u32, h: u32, rot: u16) -> Reading {
         serde_json::from_value(serde_json::json!({
             "text": text, "date": date, "order": order, "alternatives": [], "confidence": 0.9, "strength": 1.0,
-            "corner": corner, "stamp": { "x": 0, "y": 0, "w": 60, "h": 10 }, "rotation": 0
+            "corner": corner, "stamp": { "x": 0, "y": 0, "w": w, "h": h }, "rotation": rot
         }))
         .expect("a Reading")
+    }
+
+    fn reading(text: &str, date: Option<&str>, order: Option<&str>, corner: &str) -> Reading {
+        reading_box(text, date, order, corner, 60, 10, 0)
+    }
+
+    fn engine() -> EngineOptions {
+        let mut e = EngineOptions::default();
+        e.digit_height = 0.02;
+        e
     }
 
     #[test]
     fn a_reading_that_matches_is_the_label() {
         let r = reading("7 15 \u{2019}98", Some("1998-07-15"), Some("MDY"), "bottom-right");
-        assert_eq!(label("1998-07-15", &r, &EngineOptions::default()), Some(("7 15 '98".into(), "read")));
+        assert_eq!(label("1998-07-15", &r, &engine(), 0.0), Some(("7 15 '98".into(), "read")));
     }
 
     #[test]
     fn a_typed_date_follows_the_stamp_order_and_needs_a_look() {
         let r = reading("'98 7 1", Some("1998-07-01"), Some("YMD"), "bottom-right");
-        assert_eq!(label("1998-07-15", &r, &EngineOptions::default()), Some(("? '98 7 15".into(), "check")));
+        assert_eq!(label("1998-07-15", &r, &engine(), 0.0), Some(("? '98 7 15".into(), "check")));
         let z = reading("'98 07 01", None, Some("YMD"), "bottom-right");
-        assert_eq!(label("1998-07-15", &z, &EngineOptions::default()), Some(("? '98 07 15".into(), "check")));
+        assert_eq!(label("1998-07-15", &z, &engine(), 0.0), Some(("? '98 07 15".into(), "check")));
+    }
+
+    #[test]
+    fn a_loose_box_is_held_back_but_a_row_a_sideways_row_and_your_own_box_are_not() {
+        // 1800 px long edge x 2% = a digit row about 36 px high.
+        let m = |w, h, rot, corner| reading_box("7 15 '98", Some("1998-07-15"), Some("MDY"), corner, w, h, rot);
+        assert_eq!(label("1998-07-15", &m(400, 36, 0, "bottom-right"), &engine(), 1800.0), Some(("7 15 '98".into(), "read")));
+        assert_eq!(label("1998-07-15", &m(400, 100, 0, "bottom-right"), &engine(), 1800.0), Some(("? 7 15 '98".into(), "loose")));
+        assert_eq!(label("1998-07-15", &m(400, 8, 0, "bottom-right"), &engine(), 1800.0), Some(("? 7 15 '98".into(), "loose")));
+        // Turned a quarter: the row's height is the box's width.
+        assert_eq!(label("1998-07-15", &m(36, 400, 90, "right-top"), &engine(), 1800.0), Some(("7 15 '98".into(), "read")));
+        assert_eq!(label("1998-07-15", &m(100, 400, 270, "right-top"), &engine(), 1800.0), Some(("? 7 15 '98".into(), "loose")));
+        // A box you drew yourself is taken as it is.
+        assert_eq!(label("1998-07-15", &m(400, 100, 0, "custom"), &engine(), 1800.0), Some(("7 15 '98".into(), "read")));
+        // Unknown print size: nothing to compare with.
+        assert_eq!(label("1998-07-15", &m(400, 100, 0, "bottom-right"), &engine(), 0.0), Some(("7 15 '98".into(), "read")));
     }
 
     #[test]

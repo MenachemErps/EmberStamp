@@ -298,7 +298,24 @@ export class ReviewPage extends LitElement {
 
   private askAi() {
     const sel = store.selected;
-    if (sel) void this.act("Asking the AI", () => api.aiRead(sel.id));
+    if (!sel) return;
+    void this.act("Asking the AI", async () => {
+      const rec = await api.aiRead(sel.id);
+      // A date you confirmed, or a photo you left undated, is not changed by the AI. Its reading is
+      // offered instead: it goes in the date box, and Enter uses it.
+      if ((rec.status === "skipped" || rec.status === "confirmed") && store.selectedId === sel.id) {
+        const d = rec.ai?.date ?? null;
+        if (d && d !== rec.date) {
+          this.draft = d;
+          this.note = { text: `The AI read ${pretty(d)}. Your choice is kept - press Enter to use the AI's date.`, error: false };
+        } else if (d) {
+          this.note = { text: `The AI read ${pretty(d)}, the same as your date.`, error: false };
+        } else {
+          this.note = { text: "The AI found no date. Your choice is kept.", error: false };
+        }
+      }
+      return rec;
+    });
   }
 
   /** Remember the box you last drew round a stamp as where this camera prints its date. */
