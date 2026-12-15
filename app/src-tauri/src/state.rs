@@ -89,6 +89,11 @@ pub struct PhotoRecord {
     pub rotation_by: RotationSource,
     pub exported_to: Option<String>,
     pub error: Option<String>,
+    /// The name of the brightened variant when this photo's date came only from a brightened copy of the
+    /// stamp box (the optional "brightened read", see `ember_core::enhance`). Such a date always waits for
+    /// a check; it is cleared whenever a normal reading replaces it.
+    #[serde(default)]
+    pub enhanced: Option<String>,
 }
 
 impl PhotoRecord {
@@ -107,6 +112,7 @@ impl PhotoRecord {
             rotation_by: RotationSource::None,
             exported_to: None,
             error: None,
+            enhanced: None,
         }
     }
 }
