@@ -16,9 +16,16 @@
 //! * The fallback slide. Boxes about a stamp's size are slid along the strip, stepping *less than a box
 //!   high* across it - the old slide stepped further than a box was high, so a stamp lying between two
 //!   boxes was cut by both - and each size gets its own budget of reads.
+//!
+//! On top of that sits the OPTIONAL brightened read ([`crate::enhance`], `EngineOptions::enhance`, off by
+//! default). Only when it is on, and only for a box the steps above could not give a date for, a
+//! brightened copy of the stamp box is read too. What it finds is always offered for review
+//! (`Status::Check`), never accepted. With the setting off, none of that code runs and every result is
+//! exactly what it was before.
 
 use crate::diag;
 use crate::dots;
+use crate::enhance;
 use crate::engine::{self, map_back, outward_rotation, upright_crop};
 use crate::layout::print_rect;
 use crate::model::*;
@@ -41,6 +48,12 @@ const PROPOSAL_READS: usize = 36;
 
 /// Most trained-reader reads spent on the fallback slide of one crop.
 const SLIDE_READS: usize = 48;
+
+/// Hard cap on the time the brightened read may spend on one photo: no further box is started after this.
+const MAX_ENHANCE_SCAN_MS: u128 = 250;
+
+/// Most boxes the brightened read tries on one scanned photo.
+const MAX_ENHANCE_BOXES: usize = 3;
 
 /// Digit sizes looked at, as multiples of the estimate (the estimate's own first).
 const SCALES: [f32; 5] = [1.0, 0.7, 1.4, 0.5, 1.9];
@@ -199,7 +212,56 @@ fn rescue(img: &RgbImage, rect: Rect, rotation: u16, refs: &[f32], opts: &Engine
 }
 
 /// [`engine::read_marked`], and when that gives no date it is sure of, the rescue search in the same box.
+/// (With the optional brightened read on, see [`read_marked_ex`].)
 pub fn read_marked(img: &RgbImage, rect: Rect, rotation: Option<u16>, opts: &EngineOptions) -> Option<Reading> {
+    read_marked_ex(img, rect, rotation, opts).0
+}
+
+/// [`read_marked`], and also the name of the brightened variant when the reading came only from a
+/// brightened copy of the box (`None` for every normal read, and always `None` with the option off).
+///
+/// With `EngineOptions::enhance` off this is exactly the normal read. With it on, a box the normal read
+/// gave no valid date for is read once more from a brightened copy; what that finds is capped at a low
+/// confidence and the app always marks it "check".
+pub fn read_marked_ex(
+    img: &RgbImage,
+    rect: Rect,
+    rotation: Option<u16>,
+    opts: &EngineOptions,
+) -> (Option<Reading>, Option<String>) {
+    let base = read_marked_core(img, rect, rotation, opts);
+    if opts.enhance != EnhanceMode::Fallback {
+        return (base, None);
+    }
+    if base.as_ref().map_or(false, |r| r.date.is_some()) {
+        diag::note(diag::BASIC, || "  brightened read not tried: the normal read of that box already gave a date".to_string());
+        return (base, None);
+    }
+    let rect = rect.clamp_to(img.width(), img.height());
+    let print = print_rect(img);
+    let turn = rotation.map(|r| norm_rotation(r as i32)).unwrap_or_else(|| outward_rotation(print, rect));
+    match enhance::read_box(img, rect, turn, opts) {
+        Some((reading, variant)) => {
+            diag::note(diag::BASIC, || {
+                format!(
+                    "  brightened read USED for that box: {} {:?} -> {} (confidence {:.2}); it waits for you to check",
+                    variant,
+                    reading.text,
+                    reading.date.as_deref().unwrap_or("no date"),
+                    reading.confidence
+                )
+            });
+            (Some(reading), Some(variant.to_string()))
+        }
+        None => {
+            diag::note(diag::BASIC, || "  brightened read ignored for that box: it gave no valid date".to_string());
+            (base, None)
+        }
+    }
+}
+
+/// The search without the optional brightened read: [`engine::read_marked`] plus the rescue search.
+fn read_marked_core(img: &RgbImage, rect: Rect, rotation: Option<u16>, opts: &EngineOptions) -> Option<Reading> {
     let base = engine::read_marked(img, rect, rotation, opts);
     if good(base.as_ref(), opts) || !stampnet::available() {
         return base;
@@ -243,7 +305,111 @@ pub fn read_marked(img: &RgbImage, rect: Rect, rotation: Option<u16>, opts: &Eng
 
 /// [`spot::analyze_image`], and when that ends with no date it is sure of, the rescue search over the
 /// four corner windows. A reading it finds is offered as "check", never "ok".
+/// (With the optional brightened read on, see [`analyze_image_ex`].)
 pub fn analyze_image(img: &RgbImage, opts: &EngineOptions) -> Analysis {
+    analyze_image_ex(img, opts).0
+}
+
+/// [`analyze_image`], and also the name of the brightened variant when the photo's date came only from a
+/// brightened copy of a stamp box (`None` otherwise, and always `None` with the option off).
+///
+/// With `EngineOptions::enhance` off this is exactly [`analyze_image`]. With it on, a photo that is not
+/// `Ok` after the normal search gets its candidate boxes (at most three) read from brightened copies; the
+/// result is merged conservatively by [`merge_scan`] and can never make a photo `Ok`.
+pub fn analyze_image_ex(img: &RgbImage, opts: &EngineOptions) -> (Analysis, Option<String>) {
+    let mut a = analyze_core(img, opts);
+    if opts.enhance != EnhanceMode::Fallback {
+        return (a, None);
+    }
+    if a.status == Status::Ok || good(a.best.as_ref(), opts) {
+        diag::note(diag::BASIC, || "  brightened read not tried: the normal read is already sure".to_string());
+        return (a, None);
+    }
+    // The boxes there is something to read in: the best candidate's stamp row, then the next best rows.
+    let mut boxes: Vec<(Rect, u16, Corner)> = Vec::new();
+    if let Some(b) = a.best.as_ref() {
+        boxes.push((b.stamp, b.rotation, b.corner));
+    }
+    for c in &a.candidates {
+        if boxes.len() >= MAX_ENHANCE_BOXES {
+            break;
+        }
+        if !boxes.iter().any(|(r, _, _)| same_box(*r, c.stamp)) {
+            boxes.push((c.stamp, c.rotation, c.corner));
+        }
+    }
+    if boxes.is_empty() {
+        diag::note(diag::BASIC, || "  brightened read not tried: no stamp box to read".to_string());
+        return (a, None);
+    }
+    let started = Instant::now();
+    let mut found: Option<(Reading, &'static str)> = None;
+    for (rect, rot, corner) in boxes {
+        if started.elapsed().as_millis() > MAX_ENHANCE_SCAN_MS {
+            break;
+        }
+        if let Some((mut r, v)) = enhance::read_box(img, rect, rot, opts) {
+            r.corner = corner;
+            if found.as_ref().map_or(true, |(f, _)| r.confidence > f.confidence) {
+                found = Some((r, v));
+            }
+        }
+    }
+    let marker = match found {
+        Some((r, v)) => merge_scan(&mut a, r, v),
+        None => {
+            diag::note(diag::BASIC, || "  brightened read ignored: none of the boxes gave a valid date".to_string());
+            None
+        }
+    };
+    a.elapsed_ms += started.elapsed().as_millis() as u64;
+    (a, marker)
+}
+
+/// Put a brightened reading into an analysis the normal search could not finish. Conservative:
+/// * no valid date so far -> the brightened reading becomes the best one, as "check" (returns its variant);
+/// * a valid but unsure date, the same one -> nothing changes (it only agreed);
+/// * a valid but unsure date, a different one -> kept as a candidate so Review can show it, best unchanged.
+/// A photo is never made `Ok` here, whatever the confidence.
+fn merge_scan(a: &mut Analysis, r: Reading, variant: &'static str) -> Option<String> {
+    let has_date = a.best.as_ref().map_or(false, |b| b.date.is_some());
+    if !has_date {
+        diag::note(diag::BASIC, || {
+            format!(
+                "  brightened read USED ({}): {:?} -> {} (confidence {:.2}); it waits for you to check",
+                variant,
+                r.text,
+                r.date.as_deref().unwrap_or("no date"),
+                r.confidence
+            )
+        });
+        a.candidates.insert(0, r.clone());
+        a.candidates.truncate(6);
+        a.best = Some(r);
+        a.status = Status::Check;
+        return Some(variant.to_string());
+    }
+    let same = a.best.as_ref().and_then(|b| b.date.as_deref()) == r.date.as_deref();
+    if same {
+        diag::note(diag::BASIC, || {
+            format!("  brightened read ignored ({}): it agreed with the normal read ({})", variant, r.date.as_deref().unwrap_or(""))
+        });
+    } else {
+        diag::note(diag::BASIC, || {
+            format!(
+                "  brightened read kept as a candidate only ({}): {} differs from the normal read",
+                variant,
+                r.date.as_deref().unwrap_or("")
+            )
+        });
+        a.candidates.push(r);
+        a.candidates.truncate(6);
+    }
+    None
+}
+
+/// The search without the optional brightened read.
+fn analyze_core(img: &RgbImage, opts: &EngineOptions) -> Analysis {
     let mut a = spot::analyze_image(img, opts);
     if a.status == Status::Ok || good(a.best.as_ref(), opts) || !stampnet::available() {
         return a;
@@ -309,5 +475,114 @@ mod tests {
         assert!(same_box(a, Rect::new(11, 10, 100, 30)));
         assert!(!same_box(a, Rect::new(300, 10, 100, 30)));
         assert!(!same_box(a, Rect::new(10, 200, 100, 30)));
+    }
+
+    // ---------------------------------------------------------------- the optional brightened read
+
+    fn reading_json(text: &str, date: Option<&str>, conf: f32) -> Reading {
+        serde_json::from_value(serde_json::json!({
+            "text": text, "date": date, "order": "MDY", "alternatives": [], "confidence": conf, "strength": 0.5,
+            "corner": "bottom-right", "stamp": { "x": 10, "y": 20, "w": 90, "h": 14 }, "rotation": 0
+        }))
+        .expect("a Reading")
+    }
+
+    fn analysis_with(best: Option<Reading>, status: Status) -> Analysis {
+        let candidates = best.iter().cloned().collect::<Vec<_>>();
+        Analysis {
+            width: 600,
+            height: 400,
+            print_rect: Rect::new(0, 0, 600, 400),
+            windows: Vec::new(),
+            best,
+            candidates,
+            status,
+            elapsed_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_brightened_date_where_there_was_none_becomes_best_as_check_never_ok() {
+        for before in [Status::Check, Status::NoStamp] {
+            let mut a = analysis_with(Some(reading_json("7 1", None, 0.2)), before);
+            // Even a (capped) confidence above the accept level must not make the photo ok.
+            let r = reading_json("7 15 '98", Some("1998-07-15"), 0.99);
+            let marker = merge_scan(&mut a, r, "ink_axis");
+            assert_eq!(marker.as_deref(), Some("ink_axis"));
+            assert_eq!(a.status, Status::Check, "from {before:?}");
+            assert_eq!(a.best.as_ref().and_then(|b| b.date.as_deref()), Some("1998-07-15"));
+            assert_eq!(a.candidates[0].date.as_deref(), Some("1998-07-15"));
+        }
+    }
+
+    #[test]
+    fn a_brightened_date_that_only_agrees_changes_nothing() {
+        let mut a = analysis_with(Some(reading_json("7 15 '98", Some("1998-07-15"), 0.4)), Status::Check);
+        let marker = merge_scan(&mut a, reading_json("7 15 '98", Some("1998-07-15"), 0.5), "red");
+        assert!(marker.is_none());
+        assert_eq!(a.status, Status::Check);
+        assert_eq!(a.candidates.len(), 1);
+        assert_eq!(a.best.as_ref().map(|b| b.confidence), Some(0.4));
+    }
+
+    #[test]
+    fn a_different_brightened_date_is_only_a_candidate() {
+        let mut a = analysis_with(Some(reading_json("7 15 '98", Some("1998-07-15"), 0.4)), Status::Check);
+        let marker = merge_scan(&mut a, reading_json("7 16 '98", Some("1998-07-16"), 0.5), "red_minus_blue");
+        assert!(marker.is_none());
+        assert_eq!(a.status, Status::Check);
+        assert_eq!(a.best.as_ref().and_then(|b| b.date.as_deref()), Some("1998-07-15"));
+        assert_eq!(a.candidates.len(), 2);
+        assert_eq!(a.candidates[1].date.as_deref(), Some("1998-07-16"));
+    }
+
+    #[test]
+    fn the_candidate_list_stays_a_handful() {
+        let mut a = analysis_with(Some(reading_json("7 1", None, 0.2)), Status::Check);
+        for _ in 0..10 {
+            a.candidates.push(reading_json("x", None, 0.1));
+        }
+        merge_scan(&mut a, reading_json("7 15 '98", Some("1998-07-15"), 0.5), "red");
+        assert!(a.candidates.len() <= 6);
+    }
+
+    /// A plain grey picture: nothing on it for any search to find.
+    fn blank() -> RgbImage {
+        RgbImage::from_pixel(600, 400, image::Rgb([128, 128, 128]))
+    }
+
+    #[test]
+    fn with_the_option_off_a_read_is_exactly_the_normal_read() {
+        let img = blank();
+        let off = EngineOptions::default();
+        assert_eq!(off.enhance, EnhanceMode::Off);
+        let (a, marker) = analyze_image_ex(&img, &off);
+        let core = analyze_core(&img, &off);
+        assert!(marker.is_none());
+        assert_eq!(a.status, core.status);
+        assert_eq!(a.best.as_ref().map(|b| (b.text.clone(), b.date.clone(), b.stamp)), core.best.as_ref().map(|b| (b.text.clone(), b.date.clone(), b.stamp)));
+        assert_eq!(a.candidates.len(), core.candidates.len());
+        assert_eq!(a.windows, core.windows);
+        let rect = Rect::new(400, 300, 150, 40);
+        let (m, marker) = read_marked_ex(&img, rect, None, &off);
+        let base = read_marked_core(&img, rect, None, &off);
+        assert!(marker.is_none());
+        assert_eq!(m.as_ref().map(|r| (r.text.clone(), r.date.clone(), r.stamp)), base.as_ref().map(|r| (r.text.clone(), r.date.clone(), r.stamp)));
+    }
+
+    #[test]
+    fn with_the_option_on_a_picture_with_nothing_to_enhance_is_left_alone() {
+        let img = blank();
+        let on = EngineOptions { enhance: EnhanceMode::Fallback, ..Default::default() };
+        let off = EngineOptions::default();
+        let (a, marker) = analyze_image_ex(&img, &on);
+        let core = analyze_core(&img, &off);
+        assert!(marker.is_none());
+        assert_eq!(a.status, core.status);
+        assert!(a.status != Status::Ok);
+        assert_eq!(a.candidates.len(), core.candidates.len());
+        let (m, marker) = read_marked_ex(&img, Rect::new(400, 300, 150, 40), None, &on);
+        assert!(marker.is_none());
+        assert!(m.map_or(true, |r| r.date.is_none()));
     }
 }
