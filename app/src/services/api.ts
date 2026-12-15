@@ -45,6 +45,8 @@ export const api = {
   readArea: (id: number, rect: Rect, rotation?: number) =>
     invoke<PhotoRecord>("read_area", { id, rect, rotation: rotation ?? null }),
   readCorner: (id: number, index: number) => invoke<PhotoRecord>("read_corner", { id, index }),
+  /** Read a brightened copy of the stamp box (the box you give, else the current best box). Always waits for a check. */
+  readEnhanced: (id: number, rect?: Rect) => invoke<PhotoRecord>("read_enhanced", { id, rect: rect ?? null }),
   aiRead: (id: number) => invoke<PhotoRecord>("ai_read", { id }),
   setDate: (id: number, date: string | null) => invoke<PhotoRecord>("set_date", { id, date }),
   confirm: (id: number) => invoke<PhotoRecord>("confirm", { id }),
