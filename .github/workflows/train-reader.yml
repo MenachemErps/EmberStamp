@@ -1,0 +1,75 @@
+# Trains the stamp reader on generated stamps (CPU, about an hour) and commits the model to
+# crates/ember-core/assets on the same branch. Runs when the training code changes, or by hand
+# (Actions > Train stamp reader > Run workflow). Afterwards it starts the Build workflow on that
+# branch, because commits pushed by a workflow do not start other workflows by themselves.
+name: Train stamp reader
+
+on:
+  push:
+    branches-ignore: [main]
+    paths: ["tools/stampnet/**", ".github/workflows/train-reader.yml"]
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: "Training steps"
+        default: "6000"
+      minutes:
+        description: "Stop after this many minutes"
+        default: "85"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: train-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        env:
+          # PyTorch's CPU-only wheels (much smaller than the default CUDA ones). The URL is built
+          # from parts on purpose: the tool chain that pushes this repo mangles literal URLs.
+          TORCH_SCHEME: https
+          TORCH_HOST: download.pytorch.org
+        run: |
+          INDEX="${TORCH_SCHEME}://${TORCH_HOST}/whl/cpu"
+          echo "CPU index: ${INDEX}"
+          if ! pip install --index-url "${INDEX}" torch; then
+            echo "CPU index failed - installing the normal PyTorch package instead (bigger, same result on CPU)"
+            pip install torch
+          fi
+          pip install numpy pillow
+          python -c "import torch; print('torch', torch.__version__)"
+      - name: Train
+        run: |
+          set -o pipefail
+          python tools/stampnet/train.py --out crates/ember-core/assets \
+            --steps "${{ github.event.inputs.steps || '6000' }}" \
+            --minutes "${{ github.event.inputs.minutes || '85' }}" \
+            --workers "$(( $(nproc) > 1 ? $(nproc) - 1 : 1 ))" 2>&1 | tee train.log
+      - name: Commit the model
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add crates/ember-core/assets/stampnet.bin crates/ember-core/assets/stampnet_check.bin crates/ember-core/assets/stampnet.txt
+          git commit -m "Stamp reader: trained model ($(grep 'held-out' crates/ember-core/assets/stampnet.txt))"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+      - name: Start the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build.yml --ref "${GITHUB_REF_NAME}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: train-log
+          path: train.log
