@@ -127,6 +127,8 @@ export interface AiSettings {
   openrouterKey: string;
   rememberKeys: boolean;
   maxCalls: number;
+  /** Photos sent to the AI together in one request while a folder is read (1-30). */
+  batchSize: number;
   trustAi: boolean;
 }
 

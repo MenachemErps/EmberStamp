@@ -10,6 +10,8 @@ import { api, errorText, events } from "../services/api";
 import type { ExportProgress, ExportSummary, PhotoRecord, ReviewStatus, ScanProgress, Settings } from "../services/types";
 import { applyTheme } from "../theme/theme";
 
+const MAX_TOASTS = 3;
+
 export type Page = "scan" | "review" | "export" | "settings";
 
 export interface Toast { id: number; text: string; action?: { label: string; run: () => void } }
@@ -91,7 +93,9 @@ class Store extends EventTarget {
 
   toast(text: string, action?: Toast["action"]) {
     const t: Toast = { id: ++this.toastSeq, text, action };
-    this.toasts = [...this.toasts, t];
+    // At most three at once, newest kept: a burst (say, Ctrl+B through a roll) must not stack a
+    // column of messages up over the photo.
+    this.toasts = [...this.toasts.filter((x) => x.text !== text), t].slice(-MAX_TOASTS);
     this.emit();
     window.setTimeout(() => this.dismiss(t.id), action ? 8000 : 4500);
   }
