@@ -135,6 +135,9 @@ export interface Appearance { theme: "system" | "light" | "dark"; seed: string }
 /** How much the app writes to its log file. */
 export type LogLevel = "off" | "basic" | "detailed";
 
+/** Saving the stamp of every photo you confirm, with its date, for teaching the reader. Off by default. */
+export interface TrainingSettings { enabled: boolean; folder: string | null }
+
 export interface Settings {
   engine: EngineOptions;
   export: ExportOptions;
@@ -143,6 +146,7 @@ export interface Settings {
   lastFolder: string | null;
   recursive: boolean;
   logLevel: LogLevel;
+  training: TrainingSettings;
 }
 
 /** The settings as they are now, and a sentence saying what just happened. */
@@ -153,6 +157,12 @@ export interface LogInfo { path: string | null; bytes: number }
 
 /** How much teaching data (boxes you marked, dates you confirmed) has been kept. */
 export interface MarksInfo { path: string; marks: number; dates: number }
+
+/** What is in the training-crops folder: rows in labels.csv, and how many have a ? (left out until checked). */
+export interface TrainingInfo { enabled: boolean; folder: string | null; rows: number; unsure: number }
+
+/** What "Save all confirmed now" did. */
+export interface TrainingSaveAll { saved: number; unsure: number; withoutStamp: number; failed: number; message: string }
 
 export interface Preview { dataUrl: string; width: number; height: number }
 

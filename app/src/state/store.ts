@@ -1,5 +1,10 @@
 // App-wide state in one small observable object. Pages read from it and call `api`; the
 // store is updated from api results and from backend events. No framework needed.
+//
+// While a folder is read, two events arrive for every photo. Telling every page to redraw for each
+// one (and copying the whole list each time) made the work grow with the square of the number of
+// photos, so the app got slower and slower the further a big scan went. Records are now updated in
+// place straight away, and the pages are told at most once per frame.
 
 import { api, errorText, events } from "../services/api";
 import type { ExportProgress, ExportSummary, PhotoRecord, ReviewStatus, ScanProgress, Settings } from "../services/types";
@@ -22,9 +27,33 @@ class Store extends EventTarget {
   exportSummary: ExportSummary | null = null;
   toasts: Toast[] = [];
   private toastSeq = 0;
+  private frame = 0;
+  private recordsChanged = false;
 
   private emit() {
+    if (this.frame) {
+      cancelAnimationFrame(this.frame);
+      this.frame = 0;
+    }
+    this.flush();
+  }
+
+  private flush() {
+    // A new list (once per redraw, not once per photo) so anything comparing lists sees the change.
+    if (this.recordsChanged) {
+      this.recordsChanged = false;
+      this.records = this.records.slice();
+    }
     this.dispatchEvent(new Event("change"));
+  }
+
+  /** Tell the pages on the next frame; any number of calls before then make one redraw. */
+  private emitSoon() {
+    if (this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      this.flush();
+    });
   }
 
   subscribe(fn: () => void): () => void {
@@ -43,10 +72,11 @@ class Store extends EventTarget {
     this.emit();
   }
 
+  /** Take a changed photo. The list is updated at once (code right after this sees it); pages redraw on the next frame. */
   upsert(rec: PhotoRecord) {
     this.records[rec.id] = rec;
-    this.records = [...this.records];
-    this.emit();
+    this.recordsChanged = true;
+    this.emitSoon();
   }
 
   get selected(): PhotoRecord | null {
@@ -54,7 +84,9 @@ class Store extends EventTarget {
   }
 
   count(...statuses: ReviewStatus[]): number {
-    return this.records.filter((r) => r && statuses.includes(r.status)).length;
+    let n = 0;
+    for (const r of this.records) if (r && statuses.includes(r.status)) n++;
+    return n;
   }
 
   toast(text: string, action?: Toast["action"]) {
@@ -65,6 +97,7 @@ class Store extends EventTarget {
   }
 
   dismiss(id: number) {
+    if (!this.toasts.some((t) => t.id === id)) return;
     this.toasts = this.toasts.filter((t) => t.id !== id);
     this.emit();
   }
@@ -86,8 +119,14 @@ class Store extends EventTarget {
       this.scanning = true;
       this.lastFinishedCancelled = false;
       this.progress = { done: 0, total, aiCalls: 0 };
-      void api.getRecords().then((r) => {
-        this.records = r;
+      void api.getRecords().then((fresh) => {
+        // Photos read while this list was on its way already arrived as scan-item events; keep
+        // those rather than going back to "pending" (they were shown as never read before).
+        const merged = fresh.map((f) => {
+          const have = this.records[f.id];
+          return have && have.path === f.path && have.status !== "pending" && f.status === "pending" ? have : f;
+        });
+        this.records = merged;
         this.selectedId = null;
         this.emit();
       });
@@ -95,7 +134,7 @@ class Store extends EventTarget {
     void events.scanItem((rec) => this.upsert(rec));
     void events.scanProgress((p) => {
       this.progress = p;
-      this.emit();
+      this.emitSoon();
     });
     void events.scanFinished((f) => {
       this.scanning = false;
@@ -108,7 +147,7 @@ class Store extends EventTarget {
     });
     void events.exportProgress((p) => {
       this.exportProgress = p;
-      this.emit();
+      this.emitSoon();
     });
     void events.exportFinished((s) => {
       this.exporting = false;
@@ -120,6 +159,7 @@ class Store extends EventTarget {
       this.toast(`Saved ${s.written} photo${s.written === 1 ? "" : "s"}${s.failed ? `, ${s.failed} failed` : ""}`);
       this.emit();
     });
+    void events.trainingError((message) => this.toast(message));
     this.emit();
   }
 
