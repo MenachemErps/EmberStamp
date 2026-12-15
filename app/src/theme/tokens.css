@@ -1,0 +1,61 @@
+/* Material 3 tokens that are not colour: type, shape, motion, plus app-wide base styles.
+   Colours are set at runtime by theme.ts. */
+
+:root {
+  --md-ref-typeface-brand: "Roboto Flex Variable", "Roboto", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --md-ref-typeface-plain: "Roboto Flex Variable", "Roboto", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --md-icon-font: "Material Symbols Outlined";
+
+  /* Shape scale */
+  --md-sys-shape-corner-extra-small: 4px;
+  --md-sys-shape-corner-small: 8px;
+  --md-sys-shape-corner-medium: 12px;
+  --md-sys-shape-corner-large: 16px;
+  --md-sys-shape-corner-extra-large: 28px;
+  --md-sys-shape-corner-full: 9999px;
+
+  /* Motion (emphasized easing from the M3 spec) */
+  --md-sys-motion-easing-emphasized: cubic-bezier(0.2, 0, 0, 1);
+  --md-sys-motion-easing-standard: cubic-bezier(0.2, 0, 0, 1);
+  --md-sys-motion-duration-short: 150ms;
+  --md-sys-motion-duration-medium: 300ms;
+  --md-sys-motion-duration-long: 450ms;
+
+  /* Our own stamp-highlight colour, fixed so it always reads as "the date". */
+  --ember-ink: #ff8a2a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  font-family: var(--md-ref-typeface-plain);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+::selection {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+/* Slim scrollbars that follow the theme */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--md-sys-color-outline-variant);
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}

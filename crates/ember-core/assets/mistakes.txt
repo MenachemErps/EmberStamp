@@ -1,0 +1,20 @@
+Stamps where the trained model reads something different from your label.
+Check each one: it is either a typo in the label, or a stamp the model finds hard.
+A stamp marked [held out] was never trained on; [trained] was.
+
+Scan2025-12-20_195946_023__s4_0.png  [trained]  you typed: "8 8 '03"   model read: "8 8'03"
+Scan2025-12-20_200432_031__s4_0.png  [trained]  you typed: "8 17'03"   model read: "8 177'03"
+Scan2025-12-20_201252_028(1)__s4_0.png  [trained]  you typed: "11 23'04"   model read: "11 23'03"
+Scan2025-12-20_201652_024__s4_0.png  [trained]  you typed: "1 21'04"   model read: "1 212'04"
+SC_Photo_11_07-02-2003__s1_0.png  [held out]  you typed: "7 2 '03"   model read: "7 2'03"
+SC_Photo_1_06-17-2003__s1_0.png  [held out]  you typed: "6 17 '03"   model read: "6 17'03"
+SC_Photo_5_06-17-2003__s4_0.png  [held out]  you typed: "6 17 '03"   model read: "6 17'03"
+Scan2025-12-20_195946_020__s4_0.png  [held out]  you typed: "8 31 '03"   model read: "8 31'03"
+Scan2025-12-20_195946_025__s4_0.png  [held out]  you typed: "8 8 '03"   model read: "8 8'03"
+Scan2025-12-20_195946_026__s4_0.png  [held out]  you typed: "3 1 '99"   model read: "3 1'99"
+Scan2025-12-20_200950_003__s4_0.png  [held out]  you typed: "8 2'03"   model read: "9 '2'03"
+Scan2025-12-20_201252_024(1)__s4_0.png  [held out]  you typed: "11 9'03"   model read: "1 9'03"
+Scan2025-12-20_201252_024__s4_0.png  [held out]  you typed: "11 9'03"   model read: "1 9'03"
+Scan2025-12-20_201652_013__s4_0.png  [held out]  you typed: "12 22'03"   model read: "12 23'03"
+Scan2025-12-20_201652_022__s4_0.png  [held out]  you typed: "1 21'04"   model read: "1 21 '04"
+Scan2025-12-20_201652_025__s4_0.png  [held out]  you typed: "1 21'04"   model read: "1 2 2'04"

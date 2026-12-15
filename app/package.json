@@ -1,0 +1,28 @@
+{
+  "name": "emberstamp-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "start": "node ../tools/dev.mjs",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "icons": "python ../tools/make_icon.py src-tauri/app-icon.png && tauri icon src-tauri/app-icon.png",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@fontsource-variable/roboto-flex": "^5.1.0",
+    "@material/material-color-utilities": "^0.3.0",
+    "@material/web": "^2.2.0",
+    "@tauri-apps/api": "^2.1.0",
+    "@tauri-apps/plugin-dialog": "^2.0.1",
+    "lit": "^3.2.0",
+    "material-symbols": "^0.27.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.1.0",
+    "typescript": "^5.6.0",
+    "vite": "^6.0.0"
+  }
+}

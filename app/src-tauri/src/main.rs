@@ -1,0 +1,56 @@
+// Emberstamp desktop app: the Tauri shell around `ember-core`.
+//
+//   commands/   thin #[tauri::command] functions - argument plumbing only
+//   services/   the work: scanning jobs, AI helpers, previews, settings, decisions, the log
+//   state.rs    what the app remembers while it runs
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod services;
+mod state;
+
+use tauri::Manager;
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let dir = app.path().app_config_dir()?;
+            let state = state::AppState::load(dir.clone());
+            services::logger::init(dir, state.settings().log_level);
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::settings::get_settings,
+            commands::settings::save_settings,
+            commands::settings::test_ai,
+            commands::settings::log_info,
+            commands::settings::log_tail,
+            commands::settings::clear_log,
+            commands::settings::open_log_folder,
+            commands::settings::marks_info,
+            commands::spots::remember_spot,
+            commands::spots::learn_spots,
+            commands::spots::update_spots,
+            commands::library::start_scan,
+            commands::library::cancel_scan,
+            commands::library::get_records,
+            commands::library::clear_records,
+            commands::review::photo_preview,
+            commands::review::stamp_views,
+            commands::review::read_area,
+            commands::review::read_corner,
+            commands::review::ai_read,
+            commands::review::set_date,
+            commands::review::confirm,
+            commands::review::set_rotation,
+            commands::review::auto_rotate,
+            commands::review::auto_rotate_all,
+            commands::export::export_photos,
+            commands::export::reveal,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Emberstamp");
+}

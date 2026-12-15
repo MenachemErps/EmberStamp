@@ -1,0 +1,413 @@
+use super::blocking;
+use crate::services::ai::{self, orient};
+use crate::services::{decide, logger, marks, preview};
+use crate::state::{AppState, DateSource, PhotoRecord, ReviewStatus, RotationSource};
+use ember_core::{layout, read_marked, upright_crop, view_enhance, Corner, Rect, SearchWindow, Status};
+use rayon::prelude::*;
+use serde::Serialize;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub data_url: String,
+    /// Size of the original scan (all boxes are in these pixels).
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CropView {
+    pub label: String,
+    pub corner: Option<Corner>,
+    pub rotation: u16,
+    pub rect: Rect,
+    pub data_url: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StampViews {
+    pub stamp: Option<CropView>,
+    pub corners: Vec<CropView>,
+}
+
+fn corner_label(c: Corner) -> &'static str {
+    match c {
+        Corner::BottomRight => "Bottom right",
+        Corner::BottomLeft => "Bottom left",
+        Corner::TopLeft => "Top left",
+        Corner::TopRight => "Top right",
+        Corner::LeftBottom => "Left side, bottom",
+        Corner::LeftTop => "Left side, top",
+        Corner::RightTop => "Right side, top",
+        Corner::RightBottom => "Right side, bottom",
+        Corner::Custom => "Your box",
+    }
+}
+
+/// The whole scan, shrunk for the screen.
+#[tauri::command]
+pub async fn photo_preview(app: AppHandle, id: usize, max_side: Option<u32>) -> Result<Preview, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let img = state.image(id)?;
+        let small = preview::fit(&img, max_side.unwrap_or(1600).clamp(400, 4000));
+        Ok(Preview { data_url: preview::data_url(&small, 85)?, width: img.width(), height: img.height() })
+    })
+    .await
+}
+
+/// The stamp, enlarged and upright, plus the four corner windows.
+#[tauri::command]
+pub async fn stamp_views(app: AppHandle, id: usize) -> Result<StampViews, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.settings();
+        let rec = state.record(id)?;
+        let img = state.image(id)?;
+        let analysis = rec.analysis.clone();
+        let windows = match &analysis {
+            Some(a) => a.windows.clone(),
+            None => layout::search_windows(layout::print_rect(&img), &settings.engine),
+        };
+        let stamp = match analysis.as_ref().and_then(|a| a.best.clone()) {
+            Some(b) => {
+                let short = b.stamp.w.min(b.stamp.h);
+                let pad = (short as f32 * 0.9) as u32;
+                let rect = Rect::new(
+                    b.stamp.x.saturating_sub(pad),
+                    b.stamp.y.saturating_sub(pad),
+                    b.stamp.w + 2 * pad,
+                    b.stamp.h + 2 * pad,
+                )
+                .clamp_to(img.width(), img.height());
+                let crop = view_enhance(&upright_crop(&img, rect, b.rotation));
+                let width = (crop.width() * 3).clamp(300, 900);
+                Some(CropView {
+                    label: "Stamp".into(),
+                    corner: Some(b.corner),
+                    rotation: b.rotation,
+                    rect,
+                    data_url: preview::data_url(&preview::to_width(&crop, width), 90)?,
+                })
+            }
+            None => None,
+        };
+        let mut corners = Vec::new();
+        for w in &windows {
+            let crop = view_enhance(&upright_crop(&img, w.rect, w.rotation));
+            corners.push(CropView {
+                label: corner_label(w.corner).into(),
+                corner: Some(w.corner),
+                rotation: w.rotation,
+                rect: w.rect,
+                data_url: preview::data_url(&preview::to_width(&crop, 640), 85)?,
+            });
+        }
+        Ok(StampViews { stamp, corners })
+    })
+    .await
+}
+
+/// You said the stamp is in `rect`, so search it hard: several sizes, looser thresholds. A stamp is
+/// always printed facing outward from the nearest edge of the print, so that is the only way up it is
+/// read (or `rotation`, when a window's turn is known) - never upside down or sideways. If that gives
+/// no date and an AI key is set, the box - and only the box - goes to the AI, the same way up. Never
+/// silent: no date means a clear error.
+///
+/// `user_box` is true for a box you drew (not one of the corner windows): it is written to the log and
+/// kept in marks.jsonl as a true answer to "where is the stamp on this print?".
+fn apply_area_reading(
+    app: &AppHandle,
+    id: usize,
+    rect: Rect,
+    rotation: Option<u16>,
+    user_box: bool,
+) -> Result<PhotoRecord, String> {
+    let state = app.state::<AppState>();
+    let settings = state.settings();
+    let img = state.image(id)?;
+    let print = layout::print_rect(&img);
+    // The way the stamp is printed: facing outward from the nearest edge of the print.
+    let turn = rotation.unwrap_or_else(|| ember_core::outward_rotation(print, rect));
+    let started = std::time::Instant::now();
+    let reading = read_marked(&img, rect, rotation, &settings.engine);
+    if user_box {
+        if let Ok(rec) = state.record(id) {
+            marks::record_mark(&state.config_dir, &rec, print, rect, turn, reading.as_ref());
+        }
+    }
+    logger::note(1, || {
+        format!(
+            "{} on photo #{id}: box {} turn {turn} -> read {:?} = {} (confidence {:.2}) in {} ms",
+            if user_box { "mark" } else { "corner" },
+            ember_core::diag::rect_text(rect),
+            reading.as_ref().map(|r| r.text.as_str()).unwrap_or(""),
+            reading.as_ref().and_then(|r| r.date.as_deref()).unwrap_or("no date"),
+            reading.as_ref().map(|r| r.confidence).unwrap_or(0.0),
+            started.elapsed().as_millis()
+        )
+    });
+    let stamp_date = reading.as_ref().and_then(|r| r.date.clone());
+    let ai_reading = if stamp_date.is_none() && settings.ai.key().is_some() {
+        let windows: Vec<SearchWindow> = vec![SearchWindow { corner: Corner::Custom, rect, rotation: turn }];
+        Some(ai::read_stamp(&img, &windows, &settings.ai, &settings.engine))
+    } else {
+        None
+    };
+    if let Some(ar) = &ai_reading {
+        logger::note(1, || {
+            format!(
+                "  the reader found no date in that box, so the AI was asked about it -> {:?} {}{}",
+                ar.text,
+                ar.date.as_deref().unwrap_or("no date"),
+                ar.error.as_ref().map(|e| format!(" (error: {e})")).unwrap_or_default()
+            )
+        });
+    }
+    let ai_date = ai_reading.as_ref().and_then(|r| r.date.clone());
+    let rec = state.update_record(id, |r| {
+        if let Some(reading) = &reading {
+            if let Some(a) = r.analysis.as_mut() {
+                a.candidates.insert(0, reading.clone());
+                if reading.date.is_some() || ai_date.is_none() {
+                    a.best = Some(reading.clone());
+                }
+                if reading.date.is_some() {
+                    a.status = Status::Check;
+                }
+            }
+        }
+        if let Some(ar) = &ai_reading {
+            r.ai = Some(ar.clone());
+        }
+        if let Some(d) = &stamp_date {
+            r.date = Some(d.clone());
+            r.source = DateSource::Stamp;
+            r.status = ReviewStatus::Check;
+        } else if let Some(d) = &ai_date {
+            r.date = Some(d.clone());
+            r.source = DateSource::Ai;
+            r.status = ReviewStatus::Check;
+        }
+    })?;
+    if stamp_date.is_some() || ai_date.is_some() {
+        return Ok(rec);
+    }
+    let seen = reading.map(|r| r.text).unwrap_or_default();
+    let mut msg = if seen.trim().is_empty() {
+        "No stamp-coloured digits found in your box - try a slightly bigger box around the whole date.".to_string()
+    } else {
+        format!("Saw \"{seen}\" in your box but not a full date - drag a box around just the date, or type it.")
+    };
+    match &ai_reading {
+        Some(ar) => {
+            if let Some(e) = &ar.error {
+                msg.push_str(&format!(" (AI: {e})"));
+            } else if let Some(t) = &ar.text {
+                msg.push_str(&format!(" The AI read \"{t}\"."));
+            }
+        }
+        None => msg.push_str(" With an AI key in Settings, a box the reader can't finish goes to the AI (just the box)."),
+    }
+    Err(msg)
+}
+
+/// Read a box you drew on the photo (full-scan pixels). Without a rotation it is read facing outward
+/// from the nearest edge of the print, the way a stamp is printed.
+#[tauri::command]
+pub async fn read_area(app: AppHandle, id: usize, rect: Rect, rotation: Option<u16>) -> Result<PhotoRecord, String> {
+    blocking(move || apply_area_reading(&app, id, rect, rotation, true)).await
+}
+
+/// Read one of the search windows on its own (when the reader picked the wrong corner).
+#[tauri::command]
+pub async fn read_corner(app: AppHandle, id: usize, index: usize) -> Result<PhotoRecord, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let rec = state.record(id)?;
+        let win = rec
+            .analysis
+            .as_ref()
+            .and_then(|a| a.windows.get(index).copied())
+            .ok_or("that corner is not available")?;
+        apply_area_reading(&app, id, win.rect, Some(win.rotation), false)
+    })
+    .await
+}
+
+/// Ask the AI helper about this photo now (whatever the AI mode). It sees the stamp close-up(s)
+/// the reader found - what you see in Review - and then the corner strips.
+#[tauri::command]
+pub async fn ai_read(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.settings();
+        let img = state.image(id)?;
+        let rec = state.record(id)?;
+        let fallback = layout::search_windows(layout::print_rect(&img), &settings.engine);
+        let reading = ai::read_photo(&img, rec.analysis.as_ref(), &fallback, &settings.ai, &settings.engine);
+        logger::note(1, || {
+            format!(
+                "Ask AI on photo #{id}: text {:?}, date {}, error {:?}",
+                reading.text,
+                reading.date.as_deref().unwrap_or("none"),
+                reading.error
+            )
+        });
+        if let Some(e) = reading.error.clone() {
+            state.update_record(id, move |r| r.ai = Some(reading))?;
+            return Err(e);
+        }
+        state.update_record(id, |r| {
+            r.ai = Some(reading);
+            if r.status == ReviewStatus::Confirmed {
+                return;
+            }
+            r.status = ReviewStatus::Pending;
+            decide::apply(r, &settings);
+        })
+    })
+    .await
+}
+
+fn valid_date(d: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()
+}
+
+/// Type a date (or clear it to leave the photo undated).
+#[tauri::command]
+pub fn set_date(app: AppHandle, id: usize, date: Option<String>) -> Result<PhotoRecord, String> {
+    let state = app.state::<AppState>();
+    let date = date.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+    if let Some(d) = &date {
+        if !valid_date(d) {
+            return Err(format!("{d} is not a date (use YYYY-MM-DD)"));
+        }
+    }
+    let rec = state.update_record(id, |r| {
+        match date {
+            Some(d) => {
+                if r.date.as_deref() != Some(d.as_str()) {
+                    r.source = DateSource::Manual;
+                }
+                r.date = Some(d);
+                r.status = ReviewStatus::Confirmed;
+            }
+            None => {
+                r.date = None;
+                r.source = DateSource::None;
+                r.status = ReviewStatus::Skipped;
+            }
+        }
+    })?;
+    marks::record_date(&state.config_dir, &rec);
+    logger::note(1, || {
+        format!("date on photo #{id} set to {} (status {:?}, source {:?})", rec.date.as_deref().unwrap_or("none"), rec.status, rec.source)
+    });
+    Ok(rec)
+}
+
+/// Accept the date as shown.
+#[tauri::command]
+pub fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
+    let state = app.state::<AppState>();
+    let rec = state.record(id)?;
+    if rec.date.is_none() {
+        return Err("there is no date to confirm - type one first".into());
+    }
+    let confirmed = state.update_record(id, |r| r.status = ReviewStatus::Confirmed)?;
+    marks::record_date(&state.config_dir, &confirmed);
+    logger::note(1, || format!("date on photo #{id} confirmed as {} (source {:?})", confirmed.date.as_deref().unwrap_or("none"), confirmed.source));
+    Ok(confirmed)
+}
+
+/// Turn the photo (clockwise degrees to view it upright; saved as EXIF orientation).
+/// A turn you make yourself is never changed by auto-rotate.
+#[tauri::command]
+pub fn set_rotation(app: AppHandle, id: usize, rotation: i32) -> Result<PhotoRecord, String> {
+    let state = app.state::<AppState>();
+    state.update_record(id, |r| {
+        r.rotation = ember_core::norm_rotation(rotation);
+        r.rotation_by = RotationSource::Manual;
+    })
+}
+
+/// Work out which way up this photo goes. `use_ai` defaults to "if an AI key is set".
+#[tauri::command]
+pub async fn auto_rotate(app: AppHandle, id: usize, use_ai: Option<bool>) -> Result<PhotoRecord, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.settings();
+        let rec = state.record(id)?;
+        let img = state.image(id)?;
+        let use_ai = use_ai.unwrap_or_else(|| settings.ai.key().is_some());
+        let (rotation, by) = orient::decide(&rec, &img, use_ai.then_some(&settings.ai))?;
+        state.update_record(id, |r| {
+            r.rotation = rotation;
+            r.rotation_by = by;
+        })
+    })
+    .await
+}
+
+/// Auto-rotate every photo you have not turned yourself. Returns how many were set. Each updated
+/// photo is also sent as a `scan-item` event. AI calls stop at the AI call limit (then the stamp
+/// decides).
+#[tauri::command]
+pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<usize, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        if state.scanning.load(Ordering::SeqCst) {
+            return Err("wait for the scan to finish".into());
+        }
+        let settings = state.settings();
+        let use_ai = use_ai.unwrap_or_else(|| settings.ai.key().is_some());
+        let ids: Vec<usize> = state
+            .records
+            .lock()
+            .map_err(|_| "busy".to_string())?
+            .iter()
+            .filter(|r| r.rotation_by != RotationSource::Manual && r.error.is_none())
+            .map(|r| r.id)
+            .collect();
+        let limit = settings.ai.max_calls;
+        let calls = AtomicU32::new(0);
+        let changed = AtomicUsize::new(0);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(if use_ai { 4 } else { 2 })
+            .build()
+            .map_err(|e| e.to_string())?;
+        pool.install(|| {
+            ids.par_iter().for_each(|&id| {
+                let Ok(rec) = state.record(id) else { return };
+                let ai_ok = use_ai && (limit == 0 || calls.fetch_add(1, Ordering::SeqCst) < limit);
+                let decided = if ai_ok {
+                    match ember_core::load_rgb(Path::new(&rec.path)) {
+                        Ok(img) => orient::decide(&rec, &img, Some(&settings.ai)).ok(),
+                        Err(_) => None,
+                    }
+                } else {
+                    orient::from_stamp(&rec).map(|r| (r, RotationSource::Stamp))
+                };
+                let Some((rotation, by)) = decided else { return };
+                let updated = state.update_record(id, |r| {
+                    if r.rotation_by != RotationSource::Manual {
+                        r.rotation = rotation;
+                        r.rotation_by = by;
+                    }
+                });
+                if let Ok(rec) = updated {
+                    changed.fetch_add(1, Ordering::SeqCst);
+                    let _ = app.emit("scan-item", &rec);
+                }
+            })
+        });
+        Ok(changed.load(Ordering::SeqCst))
+    })
+    .await
+}

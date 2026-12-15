@@ -1,0 +1,21 @@
+[package]
+name = "emberstamp"
+description = "Emberstamp - reads the date stamp on scanned film prints"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ember-core = { path = "../../crates/ember-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+base64 = "0.22"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls"] }

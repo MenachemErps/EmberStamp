@@ -1,0 +1,168 @@
+// TypeScript mirrors of the Rust types that cross the bridge (camelCase on both sides).
+// Keep in step with crates/ember-core/src/model.rs and app/src-tauri/src/{state.rs,services/*}.
+
+export interface Rect { x: number; y: number; w: number; h: number }
+
+export type Corner =
+  | "bottom-right" | "bottom-left" | "top-left" | "top-right"
+  | "left-bottom" | "left-top" | "right-top" | "right-bottom" | "custom";
+
+export interface SearchWindow { corner: Corner; rect: Rect; rotation: number }
+
+export type EngineStatus = "ok" | "check" | "no_stamp";
+
+export interface Reading {
+  text: string;
+  date: string | null;
+  order: string | null;
+  alternatives: string[];
+  confidence: number;
+  strength: number;
+  corner: Corner;
+  stamp: Rect;
+  rotation: number;
+}
+
+export interface Analysis {
+  width: number;
+  height: number;
+  printRect: Rect;
+  windows: SearchWindow[];
+  best: Reading | null;
+  candidates: Reading[];
+  status: EngineStatus;
+  elapsedMs: number;
+}
+
+export interface AiReading {
+  provider: string;
+  model: string;
+  strip: number | null;
+  corner: Corner | null;
+  text: string | null;
+  date: string | null;
+  raw: string;
+  error: string | null;
+}
+
+export type DateSource = "none" | "stamp" | "ai" | "stamp_ai" | "manual";
+export type ReviewStatus = "pending" | "ok" | "check" | "no_stamp" | "confirmed" | "skipped" | "error";
+/** Who decided which way up the photo goes. */
+export type RotationSource = "none" | "manual" | "stamp" | "ai";
+
+export interface PhotoRecord {
+  id: number;
+  path: string;
+  name: string;
+  analysis: Analysis | null;
+  ai: AiReading | null;
+  date: string | null;
+  source: DateSource;
+  status: ReviewStatus;
+  rotation: number;
+  rotationBy: RotationSource;
+  exportedTo: string | null;
+  error: string | null;
+}
+
+export type DateOrder = "auto" | "mdy" | "dmy" | "ymd";
+
+/** What to do with remembered stamp spots. */
+export type SpotMode = "off" | "prefer" | "only";
+/** How hard a remembered spot is read. */
+export type SpotEffort = "normal" | "hard" | "max";
+
+/** Where a camera prints its date: a box on the upright print, as fractions of it. */
+export interface StampSpot {
+  name: string;
+  enabled: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  aspect: number;
+  /** How many photos it was learned from (0 = marked by hand). */
+  samples: number;
+}
+
+export interface EngineOptions {
+  windowLength: number;
+  windowDepth: number;
+  digitHeight: number;
+  minYear: number;
+  maxYear: number;
+  dateOrder: DateOrder;
+  acceptConfidence: number;
+  printLayout: boolean;
+  spotMode: SpotMode;
+  spotEffort: SpotEffort;
+  /** Kept by the app in its own file; the settings screen never changes it by saving settings. */
+  spots: StampSpot[];
+}
+
+export type Naming = "keep" | "date_prefix";
+
+/** How a photo's turn is saved: auto = PNG turned in the picture itself, JPEG gets a tag. */
+export type RotationSave = "auto" | "pixels" | "tag";
+
+export interface ExportOptions {
+  outputDir: string | null;
+  inPlace: boolean;
+  naming: Naming;
+  writeExif: boolean;
+  setFileTime: boolean;
+  yearFolders: boolean;
+  rotationSave: RotationSave;
+}
+
+export type AiProvider = "gemini" | "openrouter";
+export type AiMode = "off" | "when_unsure" | "always";
+
+export interface AiSettings {
+  provider: AiProvider;
+  mode: AiMode;
+  geminiModel: string;
+  openrouterModel: string;
+  geminiKey: string;
+  openrouterKey: string;
+  rememberKeys: boolean;
+  maxCalls: number;
+  trustAi: boolean;
+}
+
+export interface Appearance { theme: "system" | "light" | "dark"; seed: string }
+
+/** How much the app writes to its log file. */
+export type LogLevel = "off" | "basic" | "detailed";
+
+export interface Settings {
+  engine: EngineOptions;
+  export: ExportOptions;
+  ai: AiSettings;
+  appearance: Appearance;
+  lastFolder: string | null;
+  recursive: boolean;
+  logLevel: LogLevel;
+}
+
+/** The settings as they are now, and a sentence saying what just happened. */
+export interface SpotResult { settings: Settings; message: string }
+
+/** Where the log file is and how big it is. */
+export interface LogInfo { path: string | null; bytes: number }
+
+/** How much teaching data (boxes you marked, dates you confirmed) has been kept. */
+export interface MarksInfo { path: string; marks: number; dates: number }
+
+export interface Preview { dataUrl: string; width: number; height: number }
+
+export interface CropView { label: string; corner: Corner | null; rotation: number; rect: Rect; dataUrl: string }
+
+export interface StampViews { stamp: CropView | null; corners: CropView[] }
+
+export interface ScanProgress { done: number; total: number; aiCalls: number }
+export interface ScanFinished { done: number; total: number; cancelled: boolean }
+
+export interface ExportResult { source: string; target: string | null; exifWritten: boolean; note: string | null; error: string | null }
+export interface ExportProgress { done: number; total: number; current: string }
+export interface ExportSummary { written: number; failed: number; withNotes: number; outputDir: string | null; results: ExportResult[] }

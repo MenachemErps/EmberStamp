@@ -1,0 +1,16 @@
+[package]
+name = "ember-core"
+description = "Emberstamp engine: finds and reads the orange date stamp on scanned film prints."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image.workspace = true
+serde.workspace = true
+chrono.workspace = true
+# Runs the stamp finder (an ONNX model) in pure Rust - nothing to install.
+tract-onnx = "0.21"
+
+[dev-dependencies]
+serde_json.workspace = true

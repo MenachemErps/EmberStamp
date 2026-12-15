@@ -1,0 +1,95 @@
+use super::blocking;
+use crate::services::settings_store::{AiSettings, Settings};
+use crate::services::{ai, logger, marks};
+use crate::state::AppState;
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Settings {
+    state.settings()
+}
+
+#[tauri::command]
+pub fn save_settings(state: State<'_, AppState>, mut settings: Settings) -> Result<Settings, String> {
+    // The remembered stamp spots are kept by the app itself (see state.rs). The screen's copy may be
+    // older than they are, so whatever it sends back for them is ignored.
+    settings.engine.spots.clear();
+    settings.save(&state.config_dir)?;
+    let level = settings.log_level;
+    if let Ok(mut s) = state.settings.lock() {
+        *s = settings;
+    }
+    logger::set_level(level);
+    let now = state.settings();
+    logger::note(1, || format!("settings saved: {}", ember_core::diag::options_text(&now.engine)));
+    Ok(now)
+}
+
+/// Check that the AI key and model name work (one tiny call).
+#[tauri::command]
+pub async fn test_ai(app: AppHandle, ai_settings: Option<AiSettings>) -> Result<String, String> {
+    let ai_settings = match ai_settings {
+        Some(a) => a,
+        None => app.state::<AppState>().settings().ai,
+    };
+    blocking(move || ai::test_connection(&ai_settings)).await
+}
+
+/// Where the log file is and how big it is.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogInfo {
+    pub path: Option<String>,
+    pub bytes: u64,
+}
+
+#[tauri::command]
+pub fn log_info() -> LogInfo {
+    LogInfo { path: logger::path().map(|p| p.display().to_string()), bytes: logger::size() }
+}
+
+/// The last lines of the log, to show or to copy.
+#[tauri::command]
+pub fn log_tail(lines: Option<usize>) -> String {
+    logger::tail(lines.unwrap_or(300).clamp(10, 5000))
+}
+
+#[tauri::command]
+pub fn clear_log() -> Result<(), String> {
+    logger::clear()
+}
+
+/// Open the folder the log is in (File Explorer on Windows).
+#[tauri::command]
+pub fn open_log_folder() -> Result<(), String> {
+    let dir = logger::dir().ok_or("the app has no log folder yet")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("could not open {}: {e}", dir.display()))?;
+    Ok(())
+}
+
+/// How much teaching data has been kept (see services/marks.rs).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarksInfo {
+    pub path: String,
+    pub marks: usize,
+    pub dates: usize,
+}
+
+#[tauri::command]
+pub fn marks_info(state: State<'_, AppState>) -> MarksInfo {
+    let (marks, dates) = marks::counts(&state.config_dir);
+    MarksInfo { path: marks::path(&state.config_dir).display().to_string(), marks, dates }
+}

@@ -1,0 +1,47 @@
+use crate::services::scanner;
+use crate::state::{AppState, PhotoRecord};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use tauri::{AppHandle, Manager, State};
+
+/// Start reading every scan in `folder`. Returns how many files were found.
+#[tauri::command]
+pub fn start_scan(app: AppHandle, folder: String, recursive: bool) -> Result<usize, String> {
+    let path = PathBuf::from(&folder);
+    if !path.is_dir() {
+        return Err(format!("{folder} is not a folder"));
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut s = state.settings();
+        s.last_folder = Some(folder.clone());
+        s.recursive = recursive;
+        let _ = s.save(&state.config_dir);
+        // The semicolon drops the lock guard before `state` goes out of scope.
+        if let Ok(mut cur) = state.settings.lock() {
+            *cur = s;
+        };
+    }
+    scanner::start(app, path, recursive)
+}
+
+#[tauri::command]
+pub fn cancel_scan(state: State<'_, AppState>) {
+    state.cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn get_records(state: State<'_, AppState>) -> Vec<PhotoRecord> {
+    state.records.lock().map(|r| r.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn clear_records(state: State<'_, AppState>) -> Result<(), String> {
+    if state.scanning.load(Ordering::SeqCst) {
+        return Err("stop the scan first".into());
+    }
+    if let Ok(mut r) = state.records.lock() {
+        r.clear();
+    }
+    Ok(())
+}

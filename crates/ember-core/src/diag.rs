@@ -1,0 +1,141 @@
+//! A plain-language trace of what the engine did with one photo, for the app's log.
+//!
+//! Off by default and free while off: a note is a closure that only runs when the level asks for it.
+//! Notes are kept per thread (scans run on several threads at once), so the app calls [`begin`] before
+//! it analyses a photo and [`take`] straight after, on the same thread, and writes the lines to its log.
+//! The level is one setting for the whole process ([`set_level`]).
+
+use crate::model::{EngineOptions, Rect};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Nothing is recorded.
+pub const OFF: u8 = 0;
+/// One short block per photo: what was found where, and why it ended as it did.
+pub const BASIC: u8 = 1;
+/// Everything: every cut a spot is read in, and the finder's boxes (which runs the finder one extra time).
+pub const DETAIL: u8 = 2;
+
+static LEVEL: AtomicU8 = AtomicU8::new(OFF);
+
+thread_local! {
+    static NOTES: RefCell<Vec<String>> = RefCell::new(Vec::new());
+}
+
+/// Set how much is recorded (0 off, 1 basic, 2 detailed).
+pub fn set_level(level: u8) {
+    LEVEL.store(level.min(DETAIL), Ordering::Relaxed);
+}
+
+pub fn level() -> u8 {
+    LEVEL.load(Ordering::Relaxed)
+}
+
+/// True when notes of level `at` are being recorded.
+pub fn enabled(at: u8) -> bool {
+    at > OFF && level() >= at
+}
+
+/// Start a photo: forget this thread's earlier notes.
+pub fn begin() {
+    NOTES.with(|n| n.borrow_mut().clear());
+}
+
+/// Record a note, building its text only if the level wants it.
+pub fn note<F: FnOnce() -> String>(at: u8, text: F) {
+    if enabled(at) {
+        let line = text();
+        NOTES.with(|n| n.borrow_mut().push(line));
+    }
+}
+
+/// This thread's notes since [`begin`], oldest first. They are cleared.
+pub fn take() -> Vec<String> {
+    NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+/// `(x, y) WxH`.
+pub fn rect_text(r: Rect) -> String {
+    format!("({}, {}) {}x{}", r.x, r.y, r.w, r.h)
+}
+
+/// The settings that change what the engine does, on one line.
+pub fn options_text(o: &EngineOptions) -> String {
+    format!(
+        "corner windows {:.0}% along x {:.0}% deep, digit size {:.1}%, years {}-{}, date order {:?}, sure-enough {:.0}%, 4x6 layout {}, spots {} (mode {:?}, effort {:?})",
+        o.window_length * 100.0,
+        o.window_depth * 100.0,
+        o.digit_height * 100.0,
+        o.min_year,
+        o.max_year,
+        o.date_order,
+        o.accept_confidence * 100.0,
+        if o.print_layout { "on" } else { "off" },
+        o.spots.len(),
+        o.spot_mode,
+        o.spot_effort
+    )
+}
+
+/// Days since 1970-01-01 -> (year, month, day), proleptic Gregorian (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Milliseconds since the Unix epoch as `YYYY-MM-DD HH:MM:SS.mmm` (UTC).
+pub fn utc_stamp(unix_ms: u64) -> String {
+    let ms = unix_ms % 1000;
+    let secs = unix_ms / 1000;
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}.{ms:03}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_stamp_is_right_on_known_dates() {
+        assert_eq!(utc_stamp(0), "1970-01-01 00:00:00.000");
+        assert_eq!(utc_stamp(951_825_600_000), "2000-02-29 12:00:00.000");
+        assert_eq!(utc_stamp(1_797_306_252_345), "2026-12-15 03:44:12.345");
+    }
+
+    #[test]
+    fn rect_text_reads_plainly() {
+        assert_eq!(rect_text(Rect::new(5, 6, 70, 8)), "(5, 6) 70x8");
+    }
+
+    #[test]
+    fn notes_cost_nothing_when_off_and_stay_on_their_own_thread() {
+        set_level(OFF);
+        begin();
+        note(BASIC, || panic!("a note must not be built while logging is off"));
+        assert!(take().is_empty());
+
+        set_level(BASIC);
+        begin();
+        note(BASIC, || "basic".to_string());
+        note(DETAIL, || panic!("detail notes are not wanted at the basic level"));
+        let other = std::thread::spawn(|| {
+            begin();
+            note(BASIC, || "other thread".to_string());
+            take()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other, vec!["other thread".to_string()]);
+        assert_eq!(take(), vec!["basic".to_string()]);
+        set_level(OFF);
+    }
+}

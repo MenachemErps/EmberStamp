@@ -1,0 +1,84 @@
+// The only place that talks to the Rust side. Pages call these typed functions; nothing else
+// imports @tauri-apps directly.
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import type {
+  AiSettings, ExportOptions, ExportProgress, ExportSummary, LogInfo, MarksInfo, PhotoRecord, Preview, Rect,
+  ScanFinished, ScanProgress, Settings, SpotResult, StampSpot, StampViews,
+} from "./types";
+
+export const api = {
+  getSettings: () => invoke<Settings>("get_settings"),
+  saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
+  testAi: (aiSettings?: AiSettings) => invoke<string>("test_ai", { aiSettings: aiSettings ?? null }),
+
+  /** Where the log file is and how big it is. */
+  logInfo: () => invoke<LogInfo>("log_info"),
+  /** The last lines of the log (to show or copy). */
+  logTail: (lines?: number) => invoke<string>("log_tail", { lines: lines ?? null }),
+  clearLog: () => invoke<void>("clear_log"),
+  openLogFolder: () => invoke<void>("open_log_folder"),
+  /** How many boxes you marked and dates you confirmed have been kept for teaching the app. */
+  marksInfo: () => invoke<MarksInfo>("marks_info"),
+
+  /** Remember the box you drew round a stamp as where this camera prints its date. */
+  rememberSpot: (id: number, rect: Rect) => invoke<SpotResult>("remember_spot", { id, rect }),
+  /** Work out that spot from the photos you have confirmed. */
+  learnSpots: () => invoke<SpotResult>("learn_spots"),
+  /** Replace the list of remembered spots (switch one off, delete one). */
+  updateSpots: (spots: StampSpot[]) => invoke<Settings>("update_spots", { spots }),
+
+  startScan: (folder: string, recursive: boolean) => invoke<number>("start_scan", { folder, recursive }),
+  cancelScan: () => invoke<void>("cancel_scan"),
+  getRecords: () => invoke<PhotoRecord[]>("get_records"),
+  clearRecords: () => invoke<void>("clear_records"),
+
+  photoPreview: (id: number, maxSide?: number) => invoke<Preview>("photo_preview", { id, maxSide: maxSide ?? null }),
+  stampViews: (id: number) => invoke<StampViews>("stamp_views", { id }),
+  readArea: (id: number, rect: Rect, rotation?: number) =>
+    invoke<PhotoRecord>("read_area", { id, rect, rotation: rotation ?? null }),
+  readCorner: (id: number, index: number) => invoke<PhotoRecord>("read_corner", { id, index }),
+  aiRead: (id: number) => invoke<PhotoRecord>("ai_read", { id }),
+  setDate: (id: number, date: string | null) => invoke<PhotoRecord>("set_date", { id, date }),
+  confirm: (id: number) => invoke<PhotoRecord>("confirm", { id }),
+  setRotation: (id: number, rotation: number) => invoke<PhotoRecord>("set_rotation", { id, rotation }),
+  /** Smart auto-rotate one photo. `useAi` defaults to "if an AI key is set". */
+  autoRotate: (id: number, useAi?: boolean) => invoke<PhotoRecord>("auto_rotate", { id, useAi: useAi ?? null }),
+  /** Auto-rotate every photo you have not turned yourself; returns how many were set. */
+  autoRotateAll: (useAi?: boolean) => invoke<number>("auto_rotate_all", { useAi: useAi ?? null }),
+
+  exportPhotos: (options: ExportOptions, includeUnchecked: boolean) =>
+    invoke<number>("export_photos", { options, includeUnchecked }),
+  reveal: (path: string) => invoke<void>("reveal", { path }),
+
+  pickFolder: async (title: string): Promise<string | null> => {
+    const r = await open({ directory: true, multiple: false, title });
+    return typeof r === "string" ? r : null;
+  },
+};
+
+function on<T>(name: string, cb: (payload: T) => void): Promise<UnlistenFn> {
+  return listen<T>(name, (e) => cb(e.payload));
+}
+
+export const events = {
+  scanStarted: (cb: (total: number) => void) => on<number>("scan-started", cb),
+  scanItem: (cb: (rec: PhotoRecord) => void) => on<PhotoRecord>("scan-item", cb),
+  scanProgress: (cb: (p: ScanProgress) => void) => on<ScanProgress>("scan-progress", cb),
+  scanFinished: (cb: (f: ScanFinished) => void) => on<ScanFinished>("scan-finished", cb),
+  exportProgress: (cb: (p: ExportProgress) => void) => on<ExportProgress>("export-progress", cb),
+  exportFinished: (cb: (s: ExportSummary) => void) => on<ExportSummary>("export-finished", cb),
+};
+
+/** Turn whatever Tauri threw into a readable message. */
+export function errorText(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e instanceof Error) return e.message;
+  try {
+    return JSON.stringify(e);
+  } catch {
+    return String(e);
+  }
+}
