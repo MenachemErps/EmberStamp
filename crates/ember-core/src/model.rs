@@ -174,6 +174,12 @@ pub struct EngineOptions {
     pub spot_effort: SpotEffort,
     /// The optional brightened read for faint stamps. Off unless switched on in Settings.
     pub enhance: EnhanceMode,
+    /// What the stamps of the photos next to this one say (for example `6 17 '03`), one text per
+    /// neighbour. The app sets it for one photo at a time, when it re-reads a photo it was unsure of: a
+    /// roll is mostly shot on a few days, so a reading that is close to a neighbour's date is a little more
+    /// likely than one that is not (see `constrain`). Never saved to or loaded from settings.
+    #[serde(skip)]
+    pub date_hints: Vec<String>,
 }
 
 impl Default for EngineOptions {
@@ -191,6 +197,7 @@ impl Default for EngineOptions {
             spot_mode: SpotMode::Prefer,
             spot_effort: SpotEffort::Hard,
             enhance: EnhanceMode::Off,
+            date_hints: Vec::new(),
         }
     }
 }
@@ -345,5 +352,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.date.as_deref(), Some("1998-07-15"));
+    }
+
+    #[test]
+    fn neighbour_hints_are_never_saved_or_loaded() {
+        let with = EngineOptions { date_hints: vec!["6 17 '03".to_string()], ..Default::default() };
+        let j = serde_json::to_string(&with).unwrap();
+        assert!(!j.contains("dateHints") && !j.contains("date_hints"), "{j}");
+        // Even if a file says so, they start empty.
+        let loaded: EngineOptions = serde_json::from_str(r#"{"dateHints":["1 1 '01"]}"#).unwrap();
+        assert!(loaded.date_hints.is_empty());
+        assert!(EngineOptions::default().date_hints.is_empty());
     }
 }

@@ -5,6 +5,11 @@
 //! settles month vs day, and the configured order breaks real ties. When the reader merged or
 //! added a group, the text is also tried with one stray group dropped and with the digits re-split
 //! - those interpretations rank lower.
+//!
+//! The year range (`EngineOptions::min_year` .. `max_year`) is a hard limit here: a date whose year is
+//! outside it is not a date at all, so it is never returned. What happens to a reading that the range
+//! throws away is decided one level up, in `constrain` (look for a better reading, or say that there is
+//! no date) - and [`out_of_range`] lets the app say *why*.
 
 use crate::model::{DateOrder, EngineOptions};
 use chrono::NaiveDate;
@@ -19,6 +24,10 @@ pub struct DateCandidate {
 }
 
 /// Two- or four-digit year to a full year inside `[min, max]`.
+///
+/// A two-digit year can mean 19xx or 20xx. When only one of them is inside the range that settles it; when
+/// both are (a range of a century or more) the one nearer the middle of the range wins, so `'05` in a
+/// 1900-2026 range is 2005, not 1905.
 pub fn full_year(y: &str, min: i32, max: i32) -> Option<i32> {
     let v: i32 = y.parse().ok()?;
     let candidates: Vec<i32> = match y.len() {
@@ -26,7 +35,11 @@ pub fn full_year(y: &str, min: i32, max: i32) -> Option<i32> {
         4 => vec![v],
         _ => vec![],
     };
-    candidates.into_iter().find(|c| *c >= min && *c <= max)
+    let mid = (min as f64 + max as f64) / 2.0;
+    candidates.into_iter().filter(|c| *c >= min && *c <= max).min_by(|a, b| {
+        let (da, db) = ((*a as f64 - mid).abs(), (*b as f64 - mid).abs());
+        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    })
 }
 
 fn order_penalty(order: &str, year_pos: Option<usize>, pref: DateOrder) -> u8 {
@@ -146,6 +159,18 @@ pub fn parse(text: &str, opts: &EngineOptions) -> Vec<DateCandidate> {
     out
 }
 
+/// When `text` is three groups that make a real date except that its year is outside the year range, that
+/// date; otherwise `None`. It is how the app can say "the reader saw `7 4 '77`, but 1977 is outside the
+/// years you set" instead of just "no date". Only exact three-group texts count: nothing is guessed from
+/// digits that were merged or split.
+pub fn out_of_range(text: &str, opts: &EngineOptions) -> Option<NaiveDate> {
+    if text.split_whitespace().count() != 3 || !parse(text, opts).is_empty() {
+        return None;
+    }
+    let wide = EngineOptions { min_year: 1900, max_year: 2099, ..opts.clone() };
+    parse(text, &wide).into_iter().next().map(|c| c.date)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +206,44 @@ mod tests {
         let r = parse("6 4 '99", &opts);
         assert_eq!(r[0].date.to_string(), "1999-04-06");
         assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn a_two_digit_year_takes_the_century_that_fits() {
+        assert_eq!(full_year("77", 1975, 2015), Some(1977));
+        assert_eq!(full_year("10", 1975, 2015), Some(2010));
+        assert_eq!(full_year("03", 1999, 2005), Some(2003));
+        assert_eq!(full_year("99", 1999, 2005), Some(1999));
+        // outside the range: no year at all
+        assert_eq!(full_year("08", 1999, 2005), None);
+        assert_eq!(full_year("77", 1999, 2005), None);
+        assert_eq!(full_year("1977", 1999, 2005), None);
+        assert_eq!(full_year("1999", 1999, 2005), Some(1999));
+    }
+
+    #[test]
+    fn a_range_of_a_century_prefers_the_century_nearer_its_middle() {
+        assert_eq!(full_year("05", 1900, 2026), Some(2005));
+        assert_eq!(full_year("70", 1900, 2026), Some(1970));
+    }
+
+    #[test]
+    fn a_year_outside_the_range_makes_no_date() {
+        let narrow = EngineOptions { min_year: 1999, max_year: 2005, ..Default::default() };
+        assert!(parse("7 4 '77", &narrow).is_empty());
+        assert!(parse("7 4 '08", &narrow).is_empty());
+        assert_eq!(parse("7 4 '03", &narrow)[0].date.to_string(), "2003-07-04");
+    }
+
+    #[test]
+    fn out_of_range_says_which_date_was_thrown_away() {
+        let narrow = EngineOptions { min_year: 1999, max_year: 2005, ..Default::default() };
+        assert_eq!(out_of_range("7 4 '77", &narrow).map(|d| d.to_string()).as_deref(), Some("1977-07-04"));
+        assert_eq!(out_of_range("'08 7 4", &narrow).map(|d| d.to_string()).as_deref(), Some("2008-07-04"));
+        // inside the range, or not a date, or not three groups: nothing to explain
+        assert!(out_of_range("7 4 '03", &narrow).is_none());
+        assert!(out_of_range("13 40 '77", &narrow).is_none());
+        assert!(out_of_range("7 4", &narrow).is_none());
+        assert!(out_of_range("'0774", &narrow).is_none());
     }
 }
