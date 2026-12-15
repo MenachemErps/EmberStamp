@@ -137,6 +137,18 @@ pub enum SpotEffort {
     Max,
 }
 
+/// The optional brightened read (see `enhance.rs` and `boost.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EnhanceMode {
+    /// Never (default). With this, nothing about a read differs from before the feature existed.
+    #[default]
+    Off,
+    /// Only when the normal read of a box gave no date or an unsure one: read a brightened copy of that
+    /// box too and offer what it finds for review. It is never accepted on its own.
+    Fallback,
+}
+
 /// Tunables for the engine. All sizes are fractions so they work at any scan resolution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -160,6 +172,8 @@ pub struct EngineOptions {
     pub spots: Vec<StampSpot>,
     pub spot_mode: SpotMode,
     pub spot_effort: SpotEffort,
+    /// The optional brightened read for faint stamps. Off unless switched on in Settings.
+    pub enhance: EnhanceMode,
 }
 
 impl Default for EngineOptions {
@@ -176,6 +190,7 @@ impl Default for EngineOptions {
             spots: Vec::new(),
             spot_mode: SpotMode::Prefer,
             spot_effort: SpotEffort::Hard,
+            enhance: EnhanceMode::Off,
         }
     }
 }
@@ -300,5 +315,35 @@ mod tests {
         assert!(j.contains("\"spotMode\":\"only\"") && j.contains("\"spotEffort\":\"max\""), "{j}");
         let back: EngineOptions = serde_json::from_str(&j).unwrap();
         assert_eq!(back.spots, o.spots);
+    }
+
+    #[test]
+    fn the_brightened_read_is_off_by_default_and_old_settings_load_as_off() {
+        assert_eq!(EngineOptions::default().enhance, EnhanceMode::Off);
+        let old: EngineOptions =
+            serde_json::from_str(r#"{"windowLength":0.5,"spotMode":"only","spotEffort":"max"}"#).unwrap();
+        assert_eq!(old.enhance, EnhanceMode::Off);
+        // A whole settings file from before the option existed.
+        let older: EngineOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.enhance, EnhanceMode::Off);
+    }
+
+    #[test]
+    fn the_brightened_read_travels_as_a_snake_case_word() {
+        let on = EngineOptions { enhance: EnhanceMode::Fallback, ..Default::default() };
+        let j = serde_json::to_string(&on).unwrap();
+        assert!(j.contains("\"enhance\":\"fallback\""), "{j}");
+        let back: EngineOptions = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.enhance, EnhanceMode::Fallback);
+        assert!(serde_json::to_string(&EngineOptions::default()).unwrap().contains("\"enhance\":\"off\""));
+    }
+
+    #[test]
+    fn a_reading_from_before_the_brightened_read_still_loads() {
+        let r: Reading = serde_json::from_str(
+            r#"{"text":"7 15 '98","date":"1998-07-15","order":"MDY","alternatives":[],"confidence":0.9,"strength":1.0,"corner":"bottom-right","stamp":{"x":1,"y":2,"w":30,"h":6},"rotation":0}"#,
+        )
+        .unwrap();
+        assert_eq!(r.date.as_deref(), Some("1998-07-15"));
     }
 }

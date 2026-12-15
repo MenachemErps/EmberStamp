@@ -62,7 +62,7 @@ pub fn rect_text(r: Rect) -> String {
 /// The settings that change what the engine does, on one line.
 pub fn options_text(o: &EngineOptions) -> String {
     format!(
-        "corner windows {:.0}% along x {:.0}% deep, digit size {:.1}%, years {}-{}, date order {:?}, sure-enough {:.0}%, 4x6 layout {}, spots {} (mode {:?}, effort {:?})",
+        "corner windows {:.0}% along x {:.0}% deep, digit size {:.1}%, years {}-{}, date order {:?}, sure-enough {:.0}%, 4x6 layout {}, spots {} (mode {:?}, effort {:?}), brightened read {:?}",
         o.window_length * 100.0,
         o.window_depth * 100.0,
         o.digit_height * 100.0,
@@ -73,7 +73,8 @@ pub fn options_text(o: &EngineOptions) -> String {
         if o.print_layout { "on" } else { "off" },
         o.spots.len(),
         o.spot_mode,
-        o.spot_effort
+        o.spot_effort,
+        o.enhance
     )
 }
 
@@ -114,6 +115,14 @@ mod tests {
     #[test]
     fn rect_text_reads_plainly() {
         assert_eq!(rect_text(Rect::new(5, 6, 70, 8)), "(5, 6) 70x8");
+    }
+
+    #[test]
+    fn the_settings_line_says_whether_the_brightened_read_is_on() {
+        let mut o = EngineOptions::default();
+        assert!(options_text(&o).ends_with("brightened read Off"));
+        o.enhance = crate::model::EnhanceMode::Fallback;
+        assert!(options_text(&o).ends_with("brightened read Fallback"));
     }
 
     #[test]
