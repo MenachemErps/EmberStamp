@@ -1,3 +1,4 @@
+use super::export::EXPORTING;
 use crate::services::scanner;
 use crate::state::{AppState, PhotoRecord};
 use std::path::PathBuf;
@@ -10,6 +11,10 @@ pub fn start_scan(app: AppHandle, folder: String, recursive: bool) -> Result<usi
     let path = PathBuf::from(&folder);
     if !path.is_dir() {
         return Err(format!("{folder} is not a folder"));
+    }
+    // Reading replaces the photo list; a save in progress is still working from it.
+    if EXPORTING.load(Ordering::SeqCst) {
+        return Err("wait for the dated copies to finish saving first".into());
     }
     {
         let state = app.state::<AppState>();
@@ -40,8 +45,14 @@ pub fn clear_records(state: State<'_, AppState>) -> Result<(), String> {
     if state.scanning.load(Ordering::SeqCst) {
         return Err("stop the scan first".into());
     }
+    if EXPORTING.load(Ordering::SeqCst) {
+        return Err("wait for the dated copies to finish saving first".into());
+    }
     if let Ok(mut r) = state.records.lock() {
         r.clear();
+    }
+    if let Ok(mut c) = state.image_cache.lock() {
+        c.clear();
     }
     Ok(())
 }

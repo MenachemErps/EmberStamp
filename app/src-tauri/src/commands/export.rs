@@ -4,7 +4,21 @@ use ember_core::export::{export_one, ExportOptions, ExportResult};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
+
+/// True while dated copies are being saved. Two saves at once would write the same files, and
+/// reading a new folder meanwhile would replace the photo list under it (see library.rs).
+pub static EXPORTING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`EXPORTING`] when dropped - also on an early return, or if the save panics.
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        EXPORTING.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +43,13 @@ pub struct ExportSummary {
 #[tauri::command]
 pub fn export_photos(app: AppHandle, options: ExportOptions, include_unchecked: bool) -> Result<usize, String> {
     let state = app.state::<AppState>();
+    if state.scanning.load(Ordering::SeqCst) {
+        return Err("wait for the folder to finish reading first".into());
+    }
+    if EXPORTING.swap(true, Ordering::SeqCst) {
+        return Err("dated copies are already being saved".into());
+    }
+    let running = Running;
     {
         let mut s = state.settings();
         s.export = options.clone();
@@ -62,7 +83,12 @@ pub fn export_photos(app: AppHandle, options: ExportOptions, include_unchecked: 
             *seq += 1;
             if let Some(t) = &res.target {
                 let t = t.clone();
-                let _ = state.update_record(id, move |r| r.exported_to = Some(t));
+                // Only the same photo: never mark another file as saved.
+                let _ = state.update_record(id, move |r| {
+                    if r.path == path {
+                        r.exported_to = Some(t);
+                    }
+                });
             }
             let _ = app2.emit(
                 "export-progress",
@@ -77,6 +103,8 @@ pub fn export_photos(app: AppHandle, options: ExportOptions, include_unchecked: 
             output_dir: options.output_dir.clone(),
             results,
         };
+        // Free for the next save before the window hears it is done.
+        drop(running);
         let _ = app2.emit("export-finished", summary);
     });
     Ok(total)
@@ -87,6 +115,9 @@ pub fn export_photos(app: AppHandle, options: ExportOptions, include_unchecked: 
 pub fn reveal(path: String) -> Result<(), String> {
     let p = Path::new(&path);
     let dir = if p.is_dir() { p.to_path_buf() } else { p.parent().map(|d| d.to_path_buf()).unwrap_or_default() };
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return Err(format!("{path} is not there any more"));
+    }
     #[cfg(target_os = "windows")]
     let cmd = "explorer";
     #[cfg(target_os = "macos")]
