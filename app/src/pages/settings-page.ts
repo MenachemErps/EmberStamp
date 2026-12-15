@@ -524,6 +524,16 @@ export class SettingsPage extends LitElement {
             <md-outlined-text-field type="number" style="width:120px" .value=${String(a.maxCalls)}
               @change=${(ev: Event) => this.ai({ maxCalls: Math.max(0, Number((ev.target as Valued).value) || 0) })}></md-outlined-text-field>
           </div>
+          <div class="opt">
+            <div class="text"><div class="body-large">Photos per request</div><div class="body-medium muted">While a folder is read, unsure photos are sent to the AI this many at a time (1-30). One request counts as one call. Fewer is gentler if the service limits you.</div></div>
+            <md-outlined-text-field type="number" min="1" max="30" style="width:120px" .value=${String(a.batchSize ?? 12)}
+              @change=${(ev: Event) => {
+                const field = ev.target as Valued;
+                const v = Math.min(30, Math.max(1, Math.round(Number(field.value) || 12)));
+                field.value = String(v);
+                this.ai({ batchSize: v });
+              }}></md-outlined-text-field>
+          </div>
         </div>
 
         <div class="card">
