@@ -16,9 +16,10 @@
 //!    confident neighbours' stamp texts as hints (`EngineOptions::date_hints`, see `ember_core::constrain`).
 //!    The hints only help where the picture itself gives some evidence, and never overturn a clear reading.
 //!
-//! Evidence has to be independent: a neighbour whose own date came from hints, from a swap, from a brightened
-//! copy or from the AI does not count for another photo (that would be a circle). Your own confirmations do.
-//! Everything here is off with the "Use neighbouring photos" setting.
+//! Evidence has to be independent: what a photo offers its neighbours is what the *reader* made of its own
+//! stamp, on its own - not a date that hints, a swap, a brightened copy or the AI helped choose (that would be
+//! a circle). Your own confirmations count as they are. Because of that, [`annotate`] always gives the same
+//! answer however often it runs. Everything here is off with the "Use neighbouring photos" setting.
 
 use super::{decide, logger};
 use crate::state::{AppState, DateSource, PhotoRecord, ReviewStatus};
@@ -53,21 +54,17 @@ fn own_reading(r: &PhotoRecord) -> bool {
     matches!(r.source, DateSource::Stamp | DateSource::StampAi)
 }
 
-/// The date of a neighbour when it is independent evidence for another photo: you confirmed it, or its own
-/// stamp was read (by itself, without help) with some confidence.
+/// What a photo offers its neighbours as evidence: the date you confirmed, or the date the stamp reader
+/// itself first chose from this photo's own stamp (with some confidence, and without help).
 fn independent(r: &PhotoRecord) -> Option<NaiveDate> {
-    let d = parse_date(r.date.as_deref()?)?;
     match r.status {
-        ReviewStatus::Confirmed => Some(d),
+        ReviewStatus::Confirmed => parse_date(r.date.as_deref()?),
         ReviewStatus::Ok | ReviewStatus::Check => {
-            if r.hinted || r.swapped || r.enhanced.is_some() {
+            if r.hinted || r.enhanced.is_some() || !own_reading(r) || best_conf(r) < INDEPENDENT_MIN_CONF {
                 return None;
             }
-            if own_reading(r) && best_conf(r) >= INDEPENDENT_MIN_CONF {
-                Some(d)
-            } else {
-                None
-            }
+            // The reader's own first choice - not a date that a swap or the neighbours helped choose.
+            r.analysis.as_ref().and_then(|a| a.best.as_ref()).and_then(|b| b.date.as_deref()).and_then(parse_date)
         }
         _ => None,
     }
@@ -157,15 +154,14 @@ pub fn hints_for(i: usize, recs: &[PhotoRecord]) -> Vec<String> {
 /// Work out, for every photo, how many neighbours agree with it, whether a day/month swap matches the
 /// neighbours better, and whether an unread photo can be offered a date. Returns the indices that changed.
 ///
-/// Pure and repeatable: it depends only on the readings and the neighbours' dates, so running it again gives
-/// no change, and with `enabled` false it clears everything it set (and undoes a swap).
-/// Dates you confirmed, and photos you left undated, are never touched.
+/// Pure and repeatable: it depends only on the readings and your confirmations, never on its own earlier
+/// output, so running it again gives no change; with `enabled` false it clears everything it set (and undoes
+/// a swap). Dates you confirmed, and photos you left undated, are never touched.
 pub fn annotate(recs: &mut [PhotoRecord], enabled: bool) -> Vec<usize> {
     let n = recs.len();
     if n == 0 {
         return Vec::new();
     }
-    // Judged from the state before this pass, so the order of the photos cannot matter.
     let snap: Vec<Option<NaiveDate>> = recs.iter().map(|r| if enabled { independent(r) } else { None }).collect();
     let mut changed = Vec::new();
     for i in 0..n {
@@ -178,7 +174,7 @@ pub fn annotate(recs: &mut [PhotoRecord], enabled: bool) -> Vec<usize> {
         let mut swapped = false;
         let mut suggested: Option<String> = None;
         let current = r.date.as_deref().and_then(parse_date);
-        let mut support = current.map(count).unwrap_or(0);
+        let mut support = current.map(|d| count(d)).unwrap_or(0);
 
         // A day/month swap: only for a date the stamp reader alone gave and nobody has confirmed.
         let swappable = r.status == ReviewStatus::Check && r.source == DateSource::Stamp;
@@ -416,6 +412,8 @@ mod tests {
 
     const A: &str = "2003-06-17";
     const B: &str = "2003-06-18";
+    const JULY4: &str = "2003-07-04";
+    const APR7: &str = "2003-04-07";
 
     #[test]
     fn support_counts_agreeing_independent_neighbours() {
@@ -428,8 +426,8 @@ mod tests {
         ];
         annotate(&mut recs, true);
         let s: Vec<u32> = recs.iter().map(|r| r.support).collect();
-        // 4 looks at 1, 2, 3 (a window of three either side); 3 is a different date
-        assert_eq!(s, vec![2, 2, 2, 0, 2], "{s:?}");
+        // a window of three either side; photo 3 has a different date and nobody agrees with it
+        assert_eq!(s, vec![2, 3, 3, 0, 2], "{s:?}");
     }
 
     #[test]
@@ -459,15 +457,15 @@ mod tests {
 
     #[test]
     fn a_day_month_swap_is_settled_by_the_neighbours() {
-        // The reader's first choice is 18 April; 4 June... here: primary 2003-04-07, alternative 2003-07-04.
+        // The reader's first choice is 7 April; its alternative, 4 July, is the date both neighbours have.
         let mut recs = vec![
-            photo(0, Some("2003-07-04"), ReviewStatus::Ok, 0.9),
-            photo_with(1, Some("2003-04-07"), ReviewStatus::Check, 0.4, &["2003-07-04"], "7 4 '03"),
-            photo(2, Some("2003-07-04"), ReviewStatus::Ok, 0.9),
+            photo(0, Some(JULY4), ReviewStatus::Ok, 0.9),
+            photo_with(1, Some(APR7), ReviewStatus::Check, 0.4, &[JULY4], "7 4 '03"),
+            photo(2, Some(JULY4), ReviewStatus::Ok, 0.9),
         ];
         let changed = annotate(&mut recs, true);
         assert!(changed.contains(&1));
-        assert_eq!(recs[1].date.as_deref(), Some("2003-07-04"));
+        assert_eq!(recs[1].date.as_deref(), Some(JULY4));
         assert!(recs[1].swapped);
         assert_eq!(recs[1].support, 2);
         assert_eq!(recs[1].status, ReviewStatus::Check, "a swap never accepts anything");
@@ -477,10 +475,10 @@ mod tests {
     fn without_neighbours_to_go_by_the_readers_first_choice_stays() {
         let mut recs = vec![
             photo(0, Some("2003-01-01"), ReviewStatus::Ok, 0.9),
-            photo_with(1, Some("2003-04-07"), ReviewStatus::Check, 0.4, &["2003-07-04"], "7 4 '03"),
+            photo_with(1, Some(APR7), ReviewStatus::Check, 0.4, &[JULY4], "7 4 '03"),
         ];
         annotate(&mut recs, true);
-        assert_eq!(recs[1].date.as_deref(), Some("2003-04-07"));
+        assert_eq!(recs[1].date.as_deref(), Some(APR7));
         assert!(!recs[1].swapped);
     }
 
@@ -534,15 +532,17 @@ mod tests {
     #[test]
     fn switching_it_off_clears_everything_and_undoes_a_swap() {
         let mut recs = vec![
-            photo(0, Some("2003-07-04"), ReviewStatus::Ok, 0.9),
-            photo_with(1, Some("2003-04-07"), ReviewStatus::Check, 0.4, &["2003-07-04"], "7 4 '03"),
-            photo(2, None, ReviewStatus::NoStamp, 0.0),
-            photo(3, Some("2003-07-04"), ReviewStatus::Ok, 0.9),
+            photo(0, Some(JULY4), ReviewStatus::Ok, 0.9),
+            photo_with(1, Some(APR7), ReviewStatus::Check, 0.4, &[JULY4], "7 4 '03"),
+            photo(2, Some(JULY4), ReviewStatus::Ok, 0.9),
+            photo(3, None, ReviewStatus::NoStamp, 0.0),
+            photo(4, Some(JULY4), ReviewStatus::Ok, 0.9),
         ];
         annotate(&mut recs, true);
-        assert!(recs[1].swapped && recs[1].support > 0 && recs[2].suggested.is_some());
+        assert!(recs[1].swapped && recs[1].support > 0, "swapped to match the neighbours");
+        assert!(recs[3].suggested.is_some(), "between two that agree");
         annotate(&mut recs, false);
-        assert_eq!(recs[1].date.as_deref(), Some("2003-04-07"));
+        assert_eq!(recs[1].date.as_deref(), Some(APR7));
         assert!(!recs[1].swapped);
         assert!(recs.iter().all(|r| r.support == 0 && r.suggested.is_none()));
     }
@@ -550,11 +550,13 @@ mod tests {
     #[test]
     fn annotating_twice_changes_nothing_the_second_time() {
         let mut recs = vec![
-            photo(0, Some("2003-07-04"), ReviewStatus::Ok, 0.9),
-            photo_with(1, Some("2003-04-07"), ReviewStatus::Check, 0.4, &["2003-07-04"], "7 4 '03"),
+            photo(0, Some(JULY4), ReviewStatus::Ok, 0.9),
+            photo_with(1, Some(APR7), ReviewStatus::Check, 0.4, &[JULY4], "7 4 '03"),
             photo(2, None, ReviewStatus::NoStamp, 0.0),
-            photo(3, Some("2003-07-04"), ReviewStatus::Ok, 0.9),
+            photo(3, Some(JULY4), ReviewStatus::Ok, 0.9),
             photo(4, Some(A), ReviewStatus::Check, 0.5),
+            photo(5, None, ReviewStatus::NoStamp, 0.0),
+            photo(6, Some(A), ReviewStatus::Ok, 0.9),
         ];
         assert!(!annotate(&mut recs, true).is_empty());
         assert!(annotate(&mut recs, true).is_empty());
@@ -563,11 +565,14 @@ mod tests {
 
     #[test]
     fn hints_come_from_solid_neighbours_only() {
+        // you typed a different date than the reader saw: its reading is not this date, so it is spelled out
+        let mut typed = photo_with(3, Some(A), ReviewStatus::Confirmed, 0.9, &[], "9 9 '99");
+        typed.date = Some(B.to_string());
         let mut recs = vec![
             photo(0, Some(A), ReviewStatus::Ok, 0.9),
             photo(1, Some(B), ReviewStatus::Check, 0.5), // read but not accepted: not solid
             photo(2, None, ReviewStatus::NoStamp, 0.0),  // the photo being read
-            photo_with(3, Some(B), ReviewStatus::Confirmed, 0.9, &[], "9 9 '99"), // you typed it: its reading is not this date
+            typed,
             photo(4, Some(A), ReviewStatus::Ok, 0.9),
         ];
         let h = hints_for(2, &recs);

@@ -2,6 +2,7 @@
 
 use super::settings_store::Settings;
 use crate::state::{DateSource, PhotoRecord, ReviewStatus};
+use chrono::Datelike;
 use ember_core::Status;
 
 /// Recompute `date`, `source` and `status` from the readings. Dates you typed or confirmed are
@@ -36,17 +37,29 @@ pub fn apply(rec: &mut PhotoRecord, settings: &Settings) {
             (None, DateSource::None, st)
         }
     };
-    // A date that came only from a brightened copy of the stamp (the optional brightened read) is never
-    // accepted on its own: it waits for a check even when the AI read the same date, because the normal
-    // reader could not read that stamp. (A date only the AI read is a different case and keeps its rule.)
-    let status = if rec.enhanced.is_some() && status == ReviewStatus::Ok && source != DateSource::Ai {
-        ReviewStatus::Check
-    } else {
-        status
-    };
+    // A date that came only from a brightened copy of the stamp (the optional brightened read), or that the
+    // neighbouring photos' dates helped the reader choose (a second read with hints), is never accepted on
+    // its own: it waits for a check even when the AI read the same date, because the reader could not read
+    // that stamp by itself. (A date only the AI read is a different case and keeps its rule.)
+    let helped = rec.enhanced.is_some() || rec.hinted;
+    let status = if helped && status == ReviewStatus::Ok && source != DateSource::Ai { ReviewStatus::Check } else { status };
     rec.date = date;
     rec.source = source;
     rec.status = if rec.error.is_some() { ReviewStatus::Error } else { status };
+    rec.note = if rec.date.is_none() { range_note(rec, settings) } else { None };
+}
+
+/// When the reader saw a real date but its year is outside the years the user set, say so - instead of a bare
+/// "no date" that looks like the stamp could not be found.
+fn range_note(rec: &PhotoRecord, settings: &Settings) -> Option<String> {
+    let text = rec.analysis.as_ref()?.best.as_ref()?.text.clone();
+    let d = ember_core::date_parse::out_of_range(&text, &settings.engine)?;
+    Some(format!(
+        "The reader saw {text}, but {} is outside the years you set ({}-{}), so it is not accepted. If the photo really is from then, widen the range in Settings.",
+        d.year(),
+        settings.engine.min_year,
+        settings.engine.max_year
+    ))
 }
 
 /// Should the AI helper be asked about this photo?
@@ -66,18 +79,20 @@ mod tests {
     use ember_core::{Analysis, Reading, Rect};
     use std::path::PathBuf;
 
-    fn reading(date: &str, conf: f32) -> Reading {
+    fn reading_json(text: &str, date: Option<&str>, conf: f32) -> Reading {
         serde_json::from_value(serde_json::json!({
-            "text": "7 15 '98", "date": date, "order": "MDY", "alternatives": [], "confidence": conf, "strength": 0.5,
+            "text": text, "date": date, "order": "MDY", "alternatives": [], "confidence": conf, "strength": 0.5,
             "corner": "custom", "stamp": { "x": 10, "y": 20, "w": 90, "h": 14 }, "rotation": 0
         }))
         .expect("a Reading")
     }
 
-    /// A photo whose stamp reading is `date` with the given engine status, and the AI's date if any.
-    fn photo(date: &str, conf: f32, status: Status, ai_date: Option<&str>, enhanced: bool) -> PhotoRecord {
+    fn reading(date: &str, conf: f32) -> Reading {
+        reading_json("7 15 '98", Some(date), conf)
+    }
+
+    fn with_best(best: Reading, status: Status) -> PhotoRecord {
         let mut r = PhotoRecord::new(0, PathBuf::from("a.jpg"));
-        let best = reading(date, conf);
         r.analysis = Some(Analysis {
             width: 600,
             height: 400,
@@ -88,6 +103,12 @@ mod tests {
             status,
             elapsed_ms: 0,
         });
+        r
+    }
+
+    /// A photo whose stamp reading is `date` with the given engine status, and the AI's date if any.
+    fn photo(date: &str, conf: f32, status: Status, ai_date: Option<&str>, enhanced: bool) -> PhotoRecord {
+        let mut r = with_best(reading(date, conf), status);
         r.ai = ai_date.map(|d| AiReading { date: Some(d.to_string()), ..Default::default() });
         r.enhanced = enhanced.then(|| "ink_axis".to_string());
         r
@@ -150,5 +171,41 @@ mod tests {
         apply(&mut r, &s);
         assert_eq!(r.date.as_deref(), Some("1999-01-01"));
         assert_eq!(r.status, ReviewStatus::Confirmed);
+    }
+
+    #[test]
+    fn a_date_the_neighbours_helped_with_is_never_ok() {
+        let s = Settings::default();
+        let mut r = photo("1998-07-15", 0.9, Status::Ok, None, false);
+        r.hinted = true;
+        apply(&mut r, &s);
+        assert_eq!(r.status, ReviewStatus::Check);
+        assert_eq!(r.date.as_deref(), Some("1998-07-15"));
+        // and an agreeing AI does not change that
+        let mut r = photo("1998-07-15", 0.9, Status::Ok, Some("1998-07-15"), false);
+        r.hinted = true;
+        apply(&mut r, &s);
+        assert_eq!(r.status, ReviewStatus::Check);
+    }
+
+    #[test]
+    fn a_year_outside_the_range_is_explained_not_just_no_date() {
+        let mut s = Settings::default();
+        s.engine.min_year = 1999;
+        s.engine.max_year = 2005;
+        let mut r = with_best(reading_json("7 4 '77", None, 0.0), Status::Check);
+        apply(&mut r, &s);
+        assert!(r.date.is_none());
+        let note = r.note.clone().expect("a note");
+        assert!(note.contains("7 4 '77") && note.contains("1977") && note.contains("1999-2005"), "{note}");
+        // a reading with a date has nothing to explain, and the note is cleared when it is no longer true
+        let mut ok = photo("2003-07-04", 0.9, Status::Ok, None, false);
+        ok.note = Some("old".into());
+        apply(&mut ok, &s);
+        assert!(ok.note.is_none());
+        // junk that is not a date gets no range note
+        let mut junk = with_best(reading_json("1", None, 0.0), Status::NoStamp);
+        apply(&mut junk, &s);
+        assert!(junk.note.is_none());
     }
 }
