@@ -186,6 +186,95 @@ export interface TrainingInfo { enabled: boolean; folder: string | null; rows: n
 /** What "Save all confirmed now" did. */
 export interface TrainingSaveAll { saved: number; unsure: number; withoutStamp: number; failed: number; message: string }
 
+/** What the teaching folders hold (counted without opening the pictures). */
+export interface TeachCounts {
+  usable: number;
+  train: number;
+  held: number;
+  unchecked: number;
+  leftOut: number;
+  folders: number;
+  problems: string[];
+}
+
+/** One reader the app has taught itself. */
+export interface ReaderInfo {
+  id: string;
+  /** Seconds since 1970. */
+  created: number;
+  parent: string;
+  stampsTrained: number;
+  stampsHeld: number;
+  heldBefore: number;
+  heldAfter: number;
+  fixed: number;
+  broken: number;
+  steps: number;
+  minutes: number;
+  passed: boolean;
+  reason: string;
+  active: boolean;
+}
+
+export interface TeachStatus {
+  /** "Keep a picture of every stamp I confirm" is on. */
+  enabled: boolean;
+  folder: string | null;
+  defaultFolder: string;
+  extraFolders: string[];
+  counts: TeachCounts;
+  lastTotal: number;
+  newSinceLast: number;
+  /** Why a run cannot start yet (null = it can). */
+  ready: string | null;
+  running: boolean;
+  /** The saved reader in use (null = the one built into the program). */
+  active: string | null;
+  builtInChanged: boolean;
+  hasBuiltIn: boolean;
+  readers: ReaderInfo[];
+}
+
+export interface TeachProgress {
+  /** "prepare" | "baseline" | "train" | "final" */
+  stage: string;
+  step: number;
+  steps: number;
+  attempt: number;
+  attempts: number;
+  loss: number;
+  heldStart: number;
+  heldNow: number;
+  heldBest: number;
+  heldN: number;
+  etaSec: number;
+  /** [step, share of the test stamps read right] at each test. */
+  history: Array<[number, number]>;
+  message: string;
+}
+
+export interface TeachFinished {
+  ok: boolean;
+  cancelled: boolean;
+  error: string | null;
+  improved: boolean;
+  switched: boolean;
+  reason: string;
+  readerId: string | null;
+  /** The reader in use before this run (null = the built-in one), for Undo. */
+  previous: string | null;
+  heldN: number;
+  before: number;
+  after: number;
+  fixed: number;
+  broken: number;
+  stampsTrained: number;
+  stampsHeld: number;
+  minutes: number;
+  steps: number;
+  leftOut: number;
+}
+
 export interface Preview { dataUrl: string; width: number; height: number }
 
 export interface CropView { label: string; corner: Corner | null; rotation: number; rect: Rect; dataUrl: string }

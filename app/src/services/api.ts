@@ -6,7 +6,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AiSettings, ExportOptions, ExportProgress, ExportSummary, LogInfo, MarksInfo, PhotoRecord, Preview, Rect,
-  RotateSummary, ScanFinished, ScanProgress, Settings, SpotResult, StampSpot, StampViews, TrainingInfo, TrainingSaveAll,
+  RotateSummary, ScanFinished, ScanProgress, Settings, SpotResult, StampSpot, StampViews, TeachFinished, TeachProgress,
+  TeachStatus, TrainingInfo, TrainingSaveAll,
 } from "./types";
 
 export const api = {
@@ -27,6 +28,24 @@ export const api = {
   trainingInfo: () => invoke<TrainingInfo>("training_info"),
   /** Save the stamp crop of every photo confirmed so far. */
   trainingSaveAll: () => invoke<TrainingSaveAll>("training_save_all"),
+
+  /** What the app can learn from, what it has been taught, and whether a run can start. */
+  teachStatus: () => invoke<TeachStatus>("teach_status"),
+  /** Teach the reader from the confirmed stamps, in the background (`thorough` = the longer run). */
+  teachStart: (thorough?: boolean) => invoke<void>("teach_start", { thorough: thorough ?? false }),
+  /** Stop the run; nothing is changed. */
+  teachStop: () => invoke<void>("teach_stop"),
+  /** Switch to a saved reader, or (null) back to the one built into the program. */
+  teachUse: (id: string | null) => invoke<void>("teach_use", { id }),
+  teachDelete: (id: string) => invoke<void>("teach_delete", { id }),
+  /** Save a reader's files (for the repository) in a folder; says what was written. */
+  teachExport: (id: string | null, folder: string) => invoke<string>("teach_export", { id, folder }),
+  /** "Keep a picture of every stamp I confirm" on or off. */
+  teachKeep: (on: boolean) => invoke<Settings>("teach_keep", { on }),
+  teachAddFolder: (folder: string) => invoke<void>("teach_add_folder", { folder }),
+  teachRemoveFolder: (folder: string) => invoke<void>("teach_remove_folder", { folder }),
+  /** Read the photos still marked check or no stamp again with the reader in use; returns how many changed. */
+  teachRereadUnsure: () => invoke<number>("teach_reread_unsure"),
 
   /** Remember the box you drew round a stamp as where this camera prints its date. */
   rememberSpot: (id: number, rect: Rect) => invoke<SpotResult>("remember_spot", { id, rect }),
@@ -83,6 +102,9 @@ export const events = {
   exportFinished: (cb: (s: ExportSummary) => void) => on<ExportSummary>("export-finished", cb),
   /** A training crop could not be saved (the date itself was saved). */
   trainingError: (cb: (message: string) => void) => on<string>("training-error", cb),
+  /** Teaching the reader: where it is now, and how it ended. */
+  teachProgress: (cb: (p: TeachProgress) => void) => on<TeachProgress>("teach-progress", cb),
+  teachFinished: (cb: (f: TeachFinished) => void) => on<TeachFinished>("teach-finished", cb),
 };
 
 /** Turn whatever Tauri threw into a readable message. */
