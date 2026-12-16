@@ -161,6 +161,22 @@ export class TeachCard extends LitElement {
     }
   }
 
+  /** Save the stamps of the photos you confirmed before "keep a picture" was on. Reads each of those scans again. */
+  private async addConfirmed() {
+    if (this.busy) return;
+    this.busy = "Adding the dates you already confirmed";
+    this.note = { text: "Cutting out the stamp of every photo you have confirmed - this reads each scan again, so it takes a while\u2026", error: false };
+    try {
+      const r = await api.trainingSaveAll();
+      this.note = { text: r.message, error: false };
+      await this.refresh();
+    } catch (e) {
+      this.note = { text: errorText(e), error: true };
+    } finally {
+      this.busy = null;
+    }
+  }
+
   private async addFolder() {
     if (this.busy) return;
     const dir = await api.pickFolder("Choose a folder with a labels.csv and the stamp pictures");
@@ -322,6 +338,8 @@ export class TeachCard extends LitElement {
         : html`<div class="r body-medium muted">
             <md-icon>photo_camera</md-icon><span>Keeping a small picture of every stamp you confirm.</span>
             <md-text-button ?disabled=${!!this.busy} @click=${() => void this.keep(false)}>Turn off</md-text-button>
+            <md-text-button ?disabled=${!!this.busy} title="For photos you confirmed before this was on - reads each of those scans again"
+              @click=${() => void this.addConfirmed()}>Add the dates I already confirmed</md-text-button>
           </div>`}
       <div class="block">
         <div class="body-large">${c.usable} ${c.usable === 1 ? "stamp" : "stamps"} to learn from</div>
