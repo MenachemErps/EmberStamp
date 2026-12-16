@@ -66,7 +66,7 @@ export class NavRail extends LitElement {
   render() {
     const toCheck = store.count("check", "no_stamp");
     return html`
-      <div class="brand" title="Emberstamp">${logo()}</div>
+      <div class="brand" title="RetroDate">${logo()}</div>
       <md-fab size="medium" variant="primary" aria-label="Open a folder" title="Open a folder"
         @click=${() => store.go("scan")}>
         <md-icon slot="icon">folder_open</md-icon>
@@ -87,7 +87,7 @@ export class NavRail extends LitElement {
   }
 }
 
-/** The Emberstamp mark: a glowing seven-segment "8" on a rounded square. */
+/** The RetroDate mark: a glowing seven-segment "8" on a rounded square. */
 export function logo(size = 40) {
   return html`<svg width=${size} height=${size} viewBox="0 0 48 48" aria-hidden="true">
     <defs>
