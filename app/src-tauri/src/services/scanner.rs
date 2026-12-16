@@ -2,6 +2,7 @@
 //! Photos that need the AI helper are collected and asked about several at a time.
 //! With the log on (Settings > Troubleshooting) each photo leaves a block saying what was looked at.
 
+use super::settings_store::Settings;
 use super::{ai, consensus, decide, logger};
 use crate::state::{AiReading, AppState, PhotoRecord, ReviewStatus};
 use ember_core::SearchWindow;
@@ -14,6 +15,21 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp", "jpe"];
 
+/// A folder holding this file is where Emberstamp saved dated copies: reading a folder (with its sub-folders) skips it, so
+/// the copies are not read again as if they were new photos.
+pub const OUTPUT_MARKER: &str = ".emberstamp-output";
+
+/// Put [`OUTPUT_MARKER`] in `dir` (made if needed). Failing is harmless: the copies would then be found by a scan of a
+/// folder above them, as before.
+pub fn mark_output_folder(dir: &Path) {
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(
+            dir.join(OUTPUT_MARKER),
+            "Dated copies saved by Emberstamp are in this folder, so reading a folder above it skips it.\nDelete this file to read it, or choose this folder itself when reading.\n",
+        );
+    }
+}
+
 pub fn list_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![folder.to_path_buf()];
@@ -25,8 +41,11 @@ pub fn list_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
             // points back up the tree cannot make the walk go round for ever.
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
+                // Backups and the saved dated copies are not photos to read. Only the folder's own NAME counts: a
+                // scan folder that happens to have ".emberstamp-" somewhere in its path is still read.
                 let backups = p.file_name().map(|n| n.to_string_lossy().contains(".emberstamp-")).unwrap_or(false);
-                if recursive && !backups {
+                let saved_copies = p.join(OUTPUT_MARKER).is_file();
+                if recursive && !backups && !saved_copies {
                     stack.push(p);
                 }
                 continue;
@@ -38,8 +57,9 @@ pub fn list_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
                 .extension()
                 .map(|x| EXTENSIONS.contains(&x.to_string_lossy().to_ascii_lowercase().as_str()))
                 .unwrap_or(false);
-            let backup = p.to_string_lossy().contains(".emberstamp-");
-            if ok && !backup {
+            // A file of ours (a temporary or backup copy), by its own name
+            let ours = p.file_name().map(|n| n.to_string_lossy().contains(".emberstamp-")).unwrap_or(false);
+            if ok && !ours {
                 out.push(p);
             }
         }
@@ -98,11 +118,21 @@ struct Pending {
     jpegs: Vec<String>,
 }
 
+/// Take one AI request out of the scan's allowance (`limit` of 0 = no limit). The count only goes up for a request that
+/// is really going to be made - before, a photo past the limit still added one, so the counter shown while scanning
+/// climbed past the limit.
+fn take_ai_call(state: &AppState, limit: u32) -> bool {
+    state
+        .ai_calls
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| if limit == 0 || n < limit { Some(n.saturating_add(1)) } else { None })
+        .is_ok()
+}
+
 /// Analyse one record. With `batch`, a photo that wants the AI is returned as [`Pending`] (its
-/// stamp close-ups encoded) instead of being asked about on its own. Blocking.
-fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Option<Pending>), String> {
+/// stamp close-ups encoded) instead of being asked about on its own. Blocking. `settings` are the ones the scan
+/// started with, so a setting changed half-way does not make one folder read two different ways.
+fn analyse(app: &AppHandle, id: usize, batch: bool, settings: &Settings) -> Result<(PhotoRecord, Option<Pending>), String> {
     let state = app.state::<AppState>();
-    let settings = state.settings();
     let mut rec = state.record(id)?;
     let mut pending = None;
     match ember_core::load_rgb(Path::new(&rec.path)) {
@@ -130,7 +160,7 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
             rec.analysis = Some(analysis);
             rec.enhanced = enhanced;
             rec.error = None;
-            if decide::wants_ai(&rec, &settings) {
+            if decide::wants_ai(&rec, settings) {
                 if batch {
                     // In a batch only the stamp close-ups go (corners when none was found).
                     let windows = ai::panels_for(&img, rec.analysis.as_ref(), &[], false);
@@ -140,8 +170,7 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
                     }
                 } else {
                     let limit = settings.ai.max_calls;
-                    let used = state.ai_calls.fetch_add(1, Ordering::SeqCst);
-                    if limit == 0 || used < limit {
+                    if take_ai_call(&state, limit) {
                         let reading = ai::read_photo(&img, rec.analysis.as_ref(), &[], &settings.ai, &settings.engine);
                         logger::note(1, || {
                             format!(
@@ -154,6 +183,10 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
                         rec.ai = Some(reading);
                     } else {
                         logger::write(1, &format!("  photo #{id}: the AI call limit ({limit}) is reached, so it was not asked"));
+                        rec.ai = Some(AiReading {
+                            error: Some(format!("The AI call limit ({limit}) for this scan was reached, so this photo was not asked.")),
+                            ..Default::default()
+                        });
                     }
                 }
             }
@@ -164,7 +197,7 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
             rec.enhanced = None;
         }
     }
-    decide::apply(&mut rec, &settings);
+    decide::apply(&mut rec, settings);
     logger::note(1, || {
         format!(
             "  photo #{id}: decided {} (from {:?}), review status {:?}{}",
@@ -193,28 +226,50 @@ fn analyse(app: &AppHandle, id: usize, batch: bool) -> Result<(PhotoRecord, Opti
     Ok((state.record(id)?, pending))
 }
 
-/// Analyse one record (and ask the AI about it on its own if wanted). Blocking.
-#[allow(dead_code)]
-pub fn process(app: &AppHandle, id: usize) -> Result<PhotoRecord, String> {
-    analyse(app, id, false).map(|(r, _)| r)
+/// These photos will not be asked about: say why on each of them (Review shows it) instead of leaving them as if
+/// nobody had tried. Each updated photo is sent as a `scan-item` event.
+fn mark_unasked(app: &AppHandle, batch: &[Pending], why: &str, settings: &Settings) {
+    let state = app.state::<AppState>();
+    for p in batch {
+        let why = why.to_string();
+        let updated = state.update_record(p.id, |r| {
+            r.ai = Some(AiReading { error: Some(why), ..Default::default() });
+            decide::apply(r, settings);
+        });
+        if let Ok(rec) = updated {
+            let _ = app.emit("scan-item", &rec);
+        }
+    }
 }
 
 /// One AI request for several photos; each updated photo is sent as a `scan-item` event.
-/// Counts as one call against the AI call limit.
-fn send_batch(app: &AppHandle, batch: Vec<Pending>) {
+/// Counts as one call against the AI call limit. Whatever goes wrong - the limit, a crash, an answer for fewer photos
+/// than were sent - every photo in the batch ends up with an answer or a reason, none are dropped.
+fn send_batch(app: &AppHandle, batch: Vec<Pending>, settings: &Settings) {
     if batch.is_empty() {
         return;
     }
     let state = app.state::<AppState>();
-    let settings = state.settings();
     let limit = settings.ai.max_calls;
-    let used = state.ai_calls.fetch_add(1, Ordering::SeqCst);
-    if limit != 0 && used >= limit {
+    if !take_ai_call(&state, limit) {
         logger::write(1, &format!("AI: the call limit ({limit}) is reached, so a request for {} photos was not sent", batch.len()));
+        mark_unasked(app, &batch, &format!("The AI call limit ({limit}) for this scan was reached, so this photo was not asked."), settings);
         return;
     }
     let photos: Vec<ai::BatchPhoto> = batch.iter().map(|p| ai::BatchPhoto { windows: &p.windows, jpegs: &p.jpegs }).collect();
-    let readings = ai::read_batch(&photos, &settings.ai, &settings.engine);
+    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ai::read_batch(&photos, &settings.ai, &settings.engine)));
+    let mut readings: Vec<AiReading> = match asked {
+        Ok(r) => r,
+        Err(_) => {
+            logger::write(1, "AI: the request for a batch failed unexpectedly");
+            Vec::new()
+        }
+    };
+    // one answer for every photo sent (a short reply used to drop the last ones without a word)
+    while readings.len() < batch.len() {
+        readings.push(AiReading { error: Some("The AI gave no answer for this photo.".to_string()), ..Default::default() });
+    }
+    readings.truncate(batch.len());
     logger::note(1, || {
         let with_date = readings.iter().filter(|r| r.date.is_some()).count();
         let first_error = readings.iter().find_map(|r| r.error.as_deref());
@@ -230,7 +285,7 @@ fn send_batch(app: &AppHandle, batch: Vec<Pending>) {
     for (p, reading) in batch.iter().zip(readings) {
         let updated = state.update_record(p.id, |r| {
             r.ai = Some(reading);
-            decide::apply(r, &settings);
+            decide::apply(r, settings);
         });
         if let Ok(rec) = updated {
             let _ = app.emit("scan-item", &rec);
@@ -261,23 +316,25 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
     state.cancel.store(false, Ordering::SeqCst);
     state.ai_calls.store(0, Ordering::SeqCst);
     let _ = app.emit("scan-started", total);
+    // The settings this folder is read with, taken once: a setting changed while it is being read applies to the next
+    // folder, not to just the photos that happen to be left.
+    let settings = state.settings();
     logger::note(1, || {
-        let s = state.settings();
         format!(
             "scan started: {} ({} images{}); AI mode {:?}; neighbouring photos {}; settings: {}",
             folder.display(),
             total,
             if recursive { ", including sub-folders" } else { "" },
-            s.ai.mode,
-            if s.neighbors { "on" } else { "off" },
-            ember_core::diag::options_text(&s.engine)
+            settings.ai.mode,
+            if settings.neighbors { "on" } else { "off" },
+            ember_core::diag::options_text(&settings.engine)
         )
     });
 
     let app2 = app.clone();
     std::thread::spawn(move || {
         let state = app2.state::<AppState>();
-        let batch_size = state.settings().ai.batch_size.clamp(1, 30) as usize;
+        let batch_size = settings.ai.batch_size.clamp(1, 30) as usize;
         let queue: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
         let done = AtomicUsize::new(0);
         // Leave a core free so the window stays smooth.
@@ -287,7 +344,7 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
             if state.cancel.load(Ordering::SeqCst) {
                 return;
             }
-            let res = analyse(&app2, id, true);
+            let res = analyse(&app2, id, true, &settings);
             let n = done.fetch_add(1, Ordering::SeqCst) + 1;
             match res {
                 Ok((r, pending)) => {
@@ -303,7 +360,7 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
                             }
                         };
                         if let Some(b) = full {
-                            send_batch(&app2, b);
+                            send_batch(&app2, b, &settings);
                         }
                     }
                 }
@@ -336,9 +393,12 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
         }
         let rest = std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()));
         if !state.cancel.load(Ordering::SeqCst) {
-            send_batch(&app2, rest);
+            send_batch(&app2, rest, &settings);
             let n = done.load(Ordering::SeqCst);
             let _ = app2.emit("scan-progress", Progress { done: n, total, ai_calls: state.ai_calls.load(Ordering::SeqCst) });
+        } else {
+            // stopped: the photos still waiting for the AI say so, instead of looking as if the AI had not been wanted
+            mark_unasked(&app2, &rest, "The scan was stopped before this photo was sent to the AI.", &settings);
         }
         // With every photo read, the neighbouring photos can help: the unsure ones are read again with their
         // confident neighbours' dates, and each photo is marked with how many neighbours agree.
@@ -354,4 +414,56 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
         let _ = app2.emit("scan-finished", Finished { done: done.load(Ordering::SeqCst), total, cancelled });
     });
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn names(root: &Path, list: &[PathBuf]) -> Vec<String> {
+        let mut v: Vec<String> =
+            list.iter().map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn the_scan_skips_backups_copies_and_our_own_files_but_not_a_folder_with_the_text_in_its_path() {
+        // the scan folder's own name has ".emberstamp-" in it: it used to find nothing at all
+        let root = temp_root(".emberstamp-scan-test");
+        for f in ["a.jpg", "sub/b.PNG", "out/c.jpg", ".emberstamp-backups/d.jpg", "e.jpg.emberstamp-tmp", "notes.txt"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+        mark_output_folder(&root.join("out"));
+        assert_eq!(names(&root, &list_images(&root, true)), vec!["a.jpg", "sub/b.PNG"]);
+        assert_eq!(names(&root, &list_images(&root, false)), vec!["a.jpg"]);
+        // choosing the output folder itself is allowed: only a folder ABOVE it skips it
+        assert_eq!(names(&root.join("out"), &list_images(&root.join("out"), true)), vec!["c.jpg"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_ai_call_count_never_goes_past_the_limit() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ember-scan-state-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::load(dir);
+        assert!(take_ai_call(&state, 2) && take_ai_call(&state, 2));
+        assert!(!take_ai_call(&state, 2) && !take_ai_call(&state, 2));
+        assert_eq!(state.ai_calls.load(Ordering::SeqCst), 2, "requests that were never sent are not counted");
+        state.ai_calls.store(0, Ordering::SeqCst);
+        for _ in 0..5 {
+            assert!(take_ai_call(&state, 0), "0 means no limit");
+        }
+        assert_eq!(state.ai_calls.load(Ordering::SeqCst), 5);
+    }
 }

@@ -1,3 +1,4 @@
+use crate::services::scanner;
 use crate::state::{AppState, ReviewStatus};
 use chrono::NaiveDate;
 use ember_core::export::{export_one_to, target_for, ExportOptions, ExportResult};
@@ -118,6 +119,12 @@ pub fn export_photos(app: AppHandle, options: ExportOptions, include_unchecked: 
     let app2 = app.clone();
     std::thread::spawn(move || {
         let state = app2.state::<AppState>();
+        // The dated copies must not be read again as new photos the next time a folder above them is read.
+        if !options.in_place {
+            if let Some(dir) = options.output_dir.as_deref().filter(|d| !d.trim().is_empty()) {
+                scanner::mark_output_folder(Path::new(dir));
+            }
+        }
         let mut per_day: HashMap<NaiveDate, u32> = HashMap::new();
         let mut used: HashSet<String> = HashSet::new();
         let mut results = Vec::with_capacity(total);
