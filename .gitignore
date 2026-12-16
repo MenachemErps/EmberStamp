@@ -1,0 +1,31 @@
+# Build output
+/target/
+**/target/
+/app/dist/
+
+# Installed packages (Cargo.lock and app/package-lock.json are NOT ignored: commit them so builds are repeatable)
+node_modules/
+
+# Written by `npm start` (tools/dev.mjs) and by the build
+app/src-tauri/tauri.dev.json
+app/src-tauri/gen/
+app/src-tauri/icons/
+app/src-tauri/app-icon.png
+
+# The stamp finder is fetched or exported by the build; the default one is never committed (see docs/FINDER.md).
+# models/finder.onnx is the one deliberate exception: it is YOUR finder, committed on purpose.
+crates/ember-core/assets/finder.onnx
+finder-out/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local working files from training runs
+runs/
+*.log
+.DS_Store
+Thumbs.db
+*.emberstamp-tmp
