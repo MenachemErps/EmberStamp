@@ -1,6 +1,7 @@
 //! The functions the window calls for "Teach Emberstamp". Thin: the work is in `services/teach.rs`.
 
 use super::blocking;
+use crate::services::finder_teach;
 use crate::services::settings_store::Settings;
 use crate::services::teach::{self, Status};
 use crate::state::AppState;
@@ -15,7 +16,14 @@ pub async fn teach_status(app: AppHandle) -> Result<Status, String> {
 /// Start a run in the background (`thorough` = the longer one). Progress comes as events.
 #[tauri::command]
 pub async fn teach_start(app: AppHandle, thorough: Option<bool>) -> Result<(), String> {
-    blocking(move || teach::start(&app, thorough.unwrap_or(false))).await
+    blocking(move || {
+        // Both kinds of teaching use every core; running them together would make each crawl.
+        if finder_teach::running() {
+            return Err("Wait for the stamp finder teaching run to finish (or stop it) first.".to_string());
+        }
+        teach::start(&app, thorough.unwrap_or(false))
+    })
+    .await
 }
 
 /// Stop the run; nothing is changed.
@@ -68,5 +76,11 @@ pub async fn teach_remove_folder(app: AppHandle, folder: String) -> Result<(), S
 /// Read the photos still marked "check" or "no stamp" again with the reader now in use.
 #[tauri::command]
 pub async fn teach_reread_unsure(app: AppHandle) -> Result<usize, String> {
-    blocking(move || teach::reread_unsure(&app)).await
+    blocking(move || {
+        if finder_teach::running() {
+            return Err("Wait for the stamp finder teaching run to finish (or stop it) first.".to_string());
+        }
+        teach::reread_unsure(&app)
+    })
+    .await
 }

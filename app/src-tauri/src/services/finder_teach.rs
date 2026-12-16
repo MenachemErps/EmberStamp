@@ -45,8 +45,8 @@ const BUILT_IN: &str = "Will Pike's finder (built into the program)";
 /// Saved finders kept besides the one in use.
 const KEEP_FINDERS: usize = 5;
 /// The least photos with a stamp box that a run needs (the same numbers the script checks).
-pub const MIN_TRAIN: usize = 40;
-pub const MIN_HELD: usize = 10;
+pub const MIN_TRAIN: usize = 60;
+pub const MIN_HELD: usize = 20;
 /// A finder file bigger than this is not one.
 const MAX_FILE: u64 = 300 * 1024 * 1024;
 
@@ -263,6 +263,9 @@ pub fn use_finder(app: &AppHandle, id: Option<String>) -> Result<(), String> {
         return Err("Stop the finder run first.".to_string());
     }
     let state = app.state::<AppState>();
+    if state.scanning.load(Ordering::SeqCst) {
+        return Err("Wait for the folder to finish reading first.".to_string());
+    }
     let root = root_of(&state.config_dir);
     let prev = active(&root);
     activate(&root, id.as_deref(), prev.as_deref())?;
@@ -291,6 +294,9 @@ pub fn delete_finder(app: &AppHandle, id: &str) -> Result<(), String> {
 pub fn import_file(app: &AppHandle, path: &str) -> Result<String, String> {
     if running() {
         return Err("Stop the finder run first.".to_string());
+    }
+    if app.state::<AppState>().scanning.load(Ordering::SeqCst) {
+        return Err("Wait for the folder to finish reading first.".to_string());
     }
     let p = PathBuf::from(path.trim());
     let meta = std::fs::metadata(&p).map_err(|e| format!("could not open {}: {e}", p.display()))?;
@@ -442,12 +448,12 @@ fn counts_of(c: &boxes::Counts) -> BoxCounts {
 fn readiness(c: &boxes::Counts) -> Option<String> {
     if c.folders == 0 {
         return Some(
-            "No stamp boxes have been saved yet. Turn on \"Keep a picture of every stamp I confirm\" above and confirm some photos - or press \"Add the dates I already confirmed\" - and the app saves where each stamp is.".to_string(),
+            "No stamp boxes have been saved yet. In Settings > Teach the reader turn on \"Save stamp crops when I confirm a date\" and confirm some photos, or press \"Save all confirmed now\" for the photos that are open. Boxes are only saved from then on: photos confirmed before this version have none.".to_string(),
         );
     }
     if c.train < MIN_TRAIN || c.held < MIN_HELD {
         return Some(format!(
-            "Not enough yet: at least {MIN_TRAIN} photos to practise on and {MIN_HELD} to test with are needed, and there are {} and {}. Only boxes you drew yourself and boxes where the app read the date you confirmed are used.",
+            "Not enough yet: at least {MIN_TRAIN} photos to practise on and {MIN_HELD} to test with are needed (fewer test photos cannot tell a real improvement from luck), and there are {} and {}. Only boxes that were marked or found and read to the date you confirmed are used.",
             c.train, c.held
         ));
     }
@@ -484,7 +490,7 @@ pub fn status(app: &AppHandle) -> Status {
     let can_continue = finders.iter().any(|f| f.active && f.can_continue);
     Status {
         built_in_name: BUILT_IN.to_string(),
-        has_built_in: finder::bundled_available(),
+        has_built_in: finder::bundled_present(),
         active: act,
         can_continue,
         ready: readiness(&c),
@@ -574,14 +580,44 @@ fn find_python() -> Result<Interpreter, String> {
             break;
         }
     }
-    let Some(py) = found else {
+    let Some(mut py) = found else {
         return Err("Python was not found on this PC. Teaching the finder runs a Python program: install Python 3 (from python.org, with \"Add Python to PATH\" ticked), then run  pip install ultralytics huggingface_hub onnx onnxslim  in a command prompt.".to_string());
     };
+    // Run the real interpreter, not the `py` launcher: the launcher starts Python as a second process, which Stop
+    // would leave running.
+    if let Some(exe) = python_says(&py.0, &py.1, "import sys; print(sys.executable)") {
+        if !exe.is_empty() && Path::new(&exe).is_file() {
+            py = (exe, Vec::new());
+        }
+    }
     let libs = "import ultralytics, PIL, huggingface_hub, onnx";
     if python_says(&py.0, &py.1, libs).is_none() {
         return Err("Python was found, but the libraries the finder needs are not installed. In a command prompt run:  pip install ultralytics huggingface_hub onnx onnxslim  - then try again.".to_string());
     }
     Ok(py)
+}
+
+/// End a process and everything it started (Windows keeps children running when only the parent is killed).
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        hide_window(&mut cmd);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+/// The `@@KIND text` message in a line of Python output, even when text from a progress bar came before it on the
+/// same line (Ultralytics redraws its bar with carriage returns).
+fn marker(line: &str) -> Option<(&str, &str)> {
+    let at = line.rfind("@@")?;
+    let rest = line[at + 2..].split('\r').next().unwrap_or("");
+    Some(rest.split_once(' ').unwrap_or((rest, "")))
 }
 
 /// Call `f` with every line of `r` (a bad byte in a line never stops the reading).
@@ -702,6 +738,7 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
         while !done_w.load(Ordering::SeqCst) {
             if CANCEL.load(Ordering::SeqCst) {
                 if let Ok(mut c) = child_w.lock() {
+                    kill_tree(c.id());
                     let _ = c.kill();
                 }
                 break;
@@ -717,11 +754,14 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
     let mut error_line: Option<String> = None;
     if let Some(out) = stdout {
         for_each_line(out, |line| {
-            let Some(rest) = line.strip_prefix("@@") else {
-                logger::write(2, &format!("finder: {line}"));
+            let Some((kind, text)) = marker(line) else {
+                // a progress bar is redrawn many times on one line: keep only its last state, and not too much of it
+                let last = line.rsplit('\r').next().unwrap_or(line);
+                if !last.trim().is_empty() {
+                    logger::write(2, &format!("finder: {}", last.chars().take(300).collect::<String>()));
+                }
                 return;
             };
-            let (kind, text) = rest.split_once(' ').unwrap_or((rest, ""));
             match kind {
                 "STAGE" => {
                     let (name, msg) = text.split_once('|').unwrap_or((text, ""));
@@ -828,6 +868,15 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
     };
     let better = result.get("better").and_then(|b| b.as_bool()).unwrap_or(false);
     let onnx = run_dir.join("finder.onnx");
+    if better && !onnx.is_file() {
+        let why = result.get("exportError").and_then(|e| e.as_str()).filter(|e| !e.trim().is_empty()).unwrap_or("it was not written");
+        fin.error = Some(format!(
+            "The finder was taught and scored better, but saving it as an ONNX file failed ({why}), so it was not kept. The taught weights are in {}.",
+            run_dir.join("train").join("weights").join("best.pt").display()
+        ));
+        logger::write(1, &format!("finder: better but not exported: {why}"));
+        return fin;
+    }
     if !better || !onnx.is_file() {
         logger::write(
             1,
@@ -970,6 +1019,14 @@ mod tests {
         assert_eq!(got[0], "@@STAGE train|go");
         assert!(got[1].starts_with("bad "));
         assert_eq!(got[2], "@@EPOCH 1 5 0.5000");
+    }
+
+    #[test]
+    fn progress_messages_are_found_even_after_a_progress_bar() {
+        assert_eq!(marker("@@STAGE train|Teaching"), Some(("STAGE", "train|Teaching")));
+        assert_eq!(marker("  5%|## | 3/60 00:12\r 6%|## | 4/60\r@@EPOCH 3 60 0.5000"), Some(("EPOCH", "3 60 0.5000")));
+        assert_eq!(marker("@@ERROR Not enough yet"), Some(("ERROR", "Not enough yet")));
+        assert_eq!(marker("just some output"), None);
     }
 
     #[test]

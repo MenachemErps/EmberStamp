@@ -14,7 +14,8 @@
 //! `stampnet::install_override` does for the reader: the file is loaded and tried on a blank picture first, and
 //! it is only used if that works. While one is installed it is asked first; if it ever fails on a photo, the
 //! built-in finder answers instead, so a bad file can never leave a photo unread. [`clear_override`] goes back to the
-//! built-in finder, which is always the default.
+//! built-in finder, which is always the default. The built-in finder is only loaded into memory when it is needed:
+//! while yours works it is not even read.
 //!
 //! The scan is shrunk to fit 640 x 640 (keeping its shape, padded with grey), the network gives
 //! boxes, and the boxes are mapped back to full-scan pixels. Both ONNX output layouts a YOLO export
@@ -152,6 +153,11 @@ pub fn clear_override() {
 /// True while your own finder is in use instead of the built-in one.
 pub fn using_override() -> bool {
     custom_runner().is_some()
+}
+
+/// True when this build has a finder built in (without loading it).
+pub fn bundled_present() -> bool {
+    !MODEL_BYTES.is_empty()
 }
 
 /// True when the finder built into this build is there and loaded.
@@ -314,8 +320,8 @@ fn try_run(run: &Runner, input: &[f32]) -> Option<(Vec<usize>, Vec<f32>)> {
 /// Your own finder answers when one is in use; if it fails on this scan the built-in one answers instead.
 pub fn detect(img: &RgbImage) -> Option<Vec<Detection>> {
     let custom = custom_runner();
-    let bundled = runner();
-    if custom.is_none() && bundled.is_none() {
+    // The built-in finder is only loaded when it is needed: while yours works it is not even read into memory.
+    if custom.is_none() && runner().is_none() {
         return None;
     }
     let (w, h) = img.dimensions();
@@ -332,7 +338,7 @@ pub fn detect(img: &RgbImage) -> Option<Vec<Detection>> {
         }
     }
     if answer.is_none() {
-        if let Some(b) = bundled {
+        if let Some(b) = runner() {
             answer = try_run(b, input.as_slice());
         }
     }

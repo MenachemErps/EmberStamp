@@ -111,7 +111,7 @@ export class FinderCard extends LitElement {
     this.sure = null;
     await this.refresh();
     if (f.switched) {
-      store.toast(`Your finder is better: it finds ${pct(f.map50After)} (it was ${pct(f.map50Before)}) on the test photos.`);
+      store.toast(`Your finder is better: score ${pct(f.map50After)} (it was ${pct(f.map50Before)}) on the test photos.`);
     }
   }
 
@@ -243,7 +243,7 @@ export class FinderCard extends LitElement {
   render() {
     const s = this.status;
     if (!s) {
-      return html`<div class="card"><h2 class="title-large">Stamp finder</h2><div class="body-medium muted">Loading…</div></div>`;
+      return html`<div class="card"><h2 class="title-large">Stamp finder</h2><div class="body-medium muted">Loading\u2026</div></div>`;
     }
     const running = s.running || this.progress !== null;
     return html`<div class="card">
@@ -285,8 +285,9 @@ export class FinderCard extends LitElement {
       <div class="block">
         <div class="body-large">${c.trusted} ${c.trusted === 1 ? "photo" : "photos"} with a stamp box to learn from</div>
         <div class="body-medium muted">
-          ${c.train} to practise on, ${c.held} kept aside to test with. ${c.marked} of them have a box you drew yourself, which teaches the finder the most
-          (in Review press <b>M</b> and drag a box round the stamp). Only boxes you drew and boxes where the app read the date you confirmed are used.
+          ${c.train} to practise on, ${c.held} kept aside to test with. Boxes you draw yourself are the most reliable teachers (in Review press <b>M</b>
+          and drag a box round the stamp). Only boxes that were marked or found and then read to the date you confirmed are used, so a photo whose
+          date you typed over the app's reading is left out. Boxes are saved from the moment the saving switch is on: photos confirmed before that have none.
         </div>
         ${s.canContinue
           ? html`<div class="opt">
@@ -299,7 +300,7 @@ export class FinderCard extends LitElement {
           : html`<div class="body-medium muted">The next run starts from Will Pike's finder${s.active ? " (your finder here was loaded from a file, so there is nothing of it to carry on from)" : ""}.</div>`}
         <div class="r">
           <md-filled-button ?disabled=${!!this.busy || s.ready !== null} @click=${() => void this.start()}><md-icon slot="icon">school</md-icon>Teach the finder</md-filled-button>
-          <md-outlined-button ?disabled=${!!this.busy} @click=${() => void this.importFile()}><md-icon slot="icon">upload_file</md-icon>Use a finder file…</md-outlined-button>
+          <md-outlined-button ?disabled=${!!this.busy} @click=${() => void this.importFile()}><md-icon slot="icon">upload_file</md-icon>Use a finder file\u2026</md-outlined-button>
         </div>
         ${s.ready ? html`<div class="body-medium muted">${s.ready}</div>` : nothing}
         <div class="body-small muted">
@@ -325,9 +326,9 @@ export class FinderCard extends LitElement {
       <div class="bar ${determinate ? "" : "indet"}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.round(frac * 100)}>
         <div class="fill" style="width:${(frac * 100).toFixed(1)}%"></div>
       </div>
-      <div class="body-medium">${this.stopping ? "Stopping… nothing will be changed." : p?.message || "Working…"}</div>
+      <div class="body-medium">${this.stopping ? "Stopping\u2026 nothing will be changed." : p?.message || "Working\u2026"}</div>
       ${p && stage === "train"
-        ? html`<div class="body-medium muted">${p.etaSec > 0 ? `${wait(p.etaSec)} left at most - ` : ""}it stops sooner if it stops getting better.${p.best > 0 ? ` Finds ${pct(p.map50)} of the test stamps now; ${pct(p.best)} at best so far.` : ""}</div>`
+        ? html`<div class="body-medium muted">${p.etaSec > 0 ? `${wait(p.etaSec)} left at most - ` : ""}it stops sooner if it stops getting better.${p.best > 0 ? ` Score on the test photos now ${pct(p.map50)}, best so far ${pct(p.best)}.` : ""}</div>`
         : nothing}
       <div class="r">
         <md-outlined-button ?disabled=${this.stopping} @click=${() => void this.stop()}><md-icon slot="icon">stop</md-icon>Stop</md-outlined-button>
@@ -344,7 +345,7 @@ export class FinderCard extends LitElement {
     if (f.error && !f.improved) {
       return html`<div class="block"><div class="body-large bad">It could not finish</div><div class="body-medium">${f.error}</div><div class="r">${close}</div></div>`;
     }
-    const numbers = `On the ${f.photosHeld} photos kept aside to test with, it finds the stamp box ${pct(f.map50Before)} well before and ${pct(f.map50After)} now (the share of stamps found: ${pct(f.recallBefore)} before, ${pct(f.recallAfter)} now).`;
+    const numbers = `On the ${f.photosHeld} photos kept aside to test with: score ${pct(f.map50Before)} before, ${pct(f.map50After)} now (how well its boxes match yours); stamps found ${pct(f.recallBefore)} before, ${pct(f.recallAfter)} now.`;
     const caution = "The best round was picked on those same photos, so treat a small gain with care.";
     if (f.switched) {
       return html`<div class="block">
@@ -353,7 +354,7 @@ export class FinderCard extends LitElement {
         <div class="body-small muted">${caution} Taught on ${f.photosTrained} photos in ${Math.max(1, Math.round(f.minutes))} min.</div>
         <div class="r">
           <md-outlined-button ?disabled=${!!this.busy} @click=${() => void this.use(f.previous, true)}><md-icon slot="icon">undo</md-icon>Undo</md-outlined-button>
-          <md-text-button ?disabled=${!!this.busy} @click=${() => void this.save(f.finderId)}><md-icon slot="icon">save</md-icon>Save finder.onnx…</md-text-button>
+          <md-text-button ?disabled=${!!this.busy} @click=${() => void this.save(f.finderId)}><md-icon slot="icon">save</md-icon>Save finder.onnx\u2026</md-text-button>
           ${close}
         </div>
       </div>`;
@@ -385,11 +386,11 @@ export class FinderCard extends LitElement {
             <div class="body-medium">${when(f.created)}${f.active ? html`<span class="badge">in use</span>` : nothing}</div>
             <div class="body-small muted">${f.note
               ? f.note
-              : `${f.photosTrained} photos · finds the stamp box ${pct(f.map50Before)} → ${pct(f.map50After)} on ${f.photosHeld} test photos`}${f.canContinue ? " · can be carried on" : ""}</div>
+              : `${f.photosTrained} photos \u00b7 score ${pct(f.map50Before)} \u2192 ${pct(f.map50After)} on ${f.photosHeld} test photos`}${f.canContinue ? " \u00b7 can be carried on" : ""}</div>
           </div>
           <div class="r">
             ${!f.active ? html`<md-text-button ?disabled=${!!this.busy} @click=${() => void this.use(f.id)}>Use this one</md-text-button>` : nothing}
-            <md-text-button ?disabled=${!!this.busy} @click=${() => void this.save(f.id)}>Save finder.onnx…</md-text-button>
+            <md-text-button ?disabled=${!!this.busy} @click=${() => void this.save(f.id)}>Save finder.onnx\u2026</md-text-button>
             ${!f.active
               ? html`<md-text-button @click=${() => void this.deleteFinder(f.id)}>${this.sure === `del:${f.id}` ? "Really delete?" : "Delete"}</md-text-button>`
               : nothing}

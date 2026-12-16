@@ -1,5 +1,5 @@
 use super::export::EXPORTING;
-use crate::services::{scanner, teach};
+use crate::services::{finder_teach, scanner, teach};
 use crate::state::{AppState, PhotoRecord};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -19,6 +19,11 @@ pub fn start_scan(app: AppHandle, folder: String, recursive: bool) -> Result<usi
     // Teaching the reader uses every core; reading a folder at the same time would crawl.
     if teach::running() {
         return Err("wait for the teaching run to finish (or stop it) first".into());
+    }
+    // Teaching the stamp finder uses every core and the graphics card, and when it finishes it may switch the
+    // finder, which must not happen half-way through a folder.
+    if finder_teach::running() {
+        return Err("wait for the stamp finder teaching run to finish (or stop it) first".into());
     }
     {
         let state = app.state::<AppState>();
