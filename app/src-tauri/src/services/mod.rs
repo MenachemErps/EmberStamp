@@ -12,3 +12,4 @@ pub mod scanner;
 pub mod settings_store;
 pub mod teach;
 pub mod training;
+pub mod undo;
