@@ -1,0 +1,24 @@
+RetroDate
+Copyright (C) 2026 RetroDate contributors
+
+RetroDate is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. The full text is in the file LICENSE.
+
+RetroDate is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
+
+SPDX-License-Identifier: AGPL-3.0-or-later
+
+Third-party material
+--------------------
+* The stamp finder is a YOLO model by Will Pike (Hugging Face: pike00/yolo-date-stamp-detector),
+  licensed under AGPL-3.0. It is downloaded by the build and is not stored in this repository.
+  A finder fine-tuned from it with the Ultralytics package is AGPL-3.0 too.
+* The program uses libraries such as Tauri, the image crate, tract, Lit, Material Web and
+  material-color-utilities, which are under permissive licences (MIT, Apache-2.0 or BSD). Each keeps
+  its own notice.
+
+See docs/THIRD-PARTY.md for what people may do with the program and with models made with it.
