@@ -532,6 +532,8 @@ mod tests {
     #[test]
     fn a_damaged_line_is_skipped_and_a_long_file_is_tidied() {
         let dir = temp("tidy");
+        // Two lines that count for nothing (not JSON; JSON with no photo in it), then 300 lines for one photo, then one line
+        // each for three more: 303 lines that name a photo.
         let mut text = String::from("this is not json\n{\"x\":1}\n");
         for i in 0..300 {
             text.push_str(&format!("{{\"p\":\"c:/p/a.jpg\",\"size\":4,\"mtime\":{i},\"status\":\"confirmed\",\"date\":\"1998-07-15\",\"rotation\":null}}\n"));
@@ -541,7 +543,7 @@ mod tests {
         text.push_str("{\"p\":\"c:/p/d.jpg\",\"size\":4,\"mtime\":1,\"status\":null,\"date\":null,\"rotation\":45}\n");
         std::fs::write(dir.join(FILE), text).unwrap();
         let (map, n) = load(&dir);
-        assert_eq!(n, 304);
+        assert_eq!(n, 303, "300 + b + c + d; the two lines that name no photo are not counted");
         assert_eq!(map.len(), 4);
         assert_eq!(map["c:/p/a.jpg"].mtime, 299, "the newest line wins");
         assert!(!map["c:/p/b.jpg"].decided(), "a confirmed photo with no date is not a decision");
