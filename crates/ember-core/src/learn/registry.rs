@@ -71,12 +71,19 @@ pub fn now_secs() -> u64 {
 }
 
 /// Write a file so that it is never half written: to a temporary name first, then renamed over the real one.
+/// The temporary name is the WHOLE file name plus `.emberstamp-tmp`. (Replacing the extension instead gave `a.json` and
+/// `a.txt` the same temporary file, and a failed write left it behind.)
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p).map_err(|e| format!("could not create {}: {e}", p.display()))?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".emberstamp-tmp");
+    let tmp = path.with_file_name(name);
+    if let Err(e) = fs::write(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not write {}: {e}", tmp.display()));
+    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("could not write {}: {e}", path.display())
@@ -362,6 +369,25 @@ mod tests {
             reason: "It fixed 5 and broke 1.".to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_write_leaves_no_temporary_file_and_files_with_one_stem_do_not_share_one() {
+        let root = temp_dir("atomic");
+        atomic_write(&root.join("a.json"), b"one").unwrap();
+        atomic_write(&root.join("a.txt"), b"two").unwrap();
+        assert_eq!(fs::read(root.join("a.json")).unwrap(), b"one");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"two");
+        let names: Vec<String> = fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(names.iter().all(|n| !n.contains("tmp")), "{names:?}");
+        // writing again replaces what was there
+        atomic_write(&root.join("a.json"), b"three").unwrap();
+        assert_eq!(fs::read(root.join("a.json")).unwrap(), b"three");
+        // a write that cannot be finished (the target is a folder) leaves nothing behind
+        fs::create_dir_all(root.join("dir")).unwrap();
+        assert!(atomic_write(&root.join("dir"), b"x").is_err());
+        assert!(!root.join("dir.emberstamp-tmp").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
