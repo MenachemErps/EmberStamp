@@ -1,6 +1,7 @@
 import { LitElement, css, html, nothing } from "lit";
 import { api } from "../services/api";
 import { pretty } from "../services/dates";
+import { summarize } from "../services/why-summary";
 import { store } from "../state/store";
 import { layout, typescale } from "../theme/shared-styles";
 
@@ -61,6 +62,11 @@ export class ScanPage extends LitElement {
       .stat.good { background: var(--md-sys-color-primary-container); color: var(--md-sys-color-on-primary-container); }
       .stat.warn { background: var(--md-sys-color-tertiary-container); color: var(--md-sys-color-on-tertiary-container); }
       md-linear-progress { width: 100%; margin-top: 16px; --md-linear-progress-track-height: 6px; --md-linear-progress-active-indicator-height: 6px; --md-linear-progress-track-shape: 3px; }
+      .why { margin-top: 16px; }
+      .why-row { display: flex; align-items: center; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--md-sys-color-outline-variant); }
+      .why-row:last-child { border-bottom: 0; }
+      .why-main { flex: 1; min-width: 0; }
+      .why-n { min-width: 48px; text-align: right; font-variant-numeric: tabular-nums; }
       .feed { margin-top: 24px; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
       .item {
         all: unset; cursor: pointer;
@@ -106,6 +112,28 @@ export class ScanPage extends LitElement {
       if (r && r.status !== "pending") out.push(r);
     }
     return out;
+  }
+
+  /** Why the photos that need a look are waiting - only once the folder has been read, so the numbers do not jump about. */
+  private renderWhy() {
+    if (store.scanning) return nothing;
+    const groups = summarize(store.records);
+    if (!groups.length) return nothing;
+    const total = groups.reduce((n, g) => n + g.count, 0);
+    return html`<div class="card why">
+      <div class="title-medium">Why ${total} ${total === 1 ? "photo is" : "photos are"} waiting for you</div>
+      <div class="body-medium muted">The same reason the Review page gives under each stamp, counted. "Look" opens the first photo of a group.</div>
+      ${groups.map(
+        (g) => html`<div class="why-row">
+          <div class="why-main">
+            <div class="body-large">${g.label}</div>
+            <div class="body-medium muted">${g.hint}</div>
+          </div>
+          <span class="why-n title-large">${g.count}</span>
+          <md-outlined-button @click=${() => { store.select(g.firstId); store.go("review"); }}>Look</md-outlined-button>
+        </div>`,
+      )}
+    </div>`;
   }
 
   render() {
@@ -159,6 +187,8 @@ export class ScanPage extends LitElement {
             </div>`
           : nothing}
       </div>
+
+      ${this.renderWhy()}
 
       ${recent.length
         ? html`<div class="feed">
