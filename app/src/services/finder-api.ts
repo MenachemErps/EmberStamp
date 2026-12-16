@@ -79,6 +79,11 @@ export interface FinderFinished {
   map50After: number;
   recallBefore: number;
   recallAfter: number;
+  /** Boxes per photo that are not on a stamp, at the program's own settings (0 when the script could not count them). */
+  extraBefore: number;
+  extraAfter: number;
+  /** The new finder was not clearly better, but it can still be used: "Use it anyway". */
+  canKeepAnyway: boolean;
   minutes: number;
 }
 
@@ -98,6 +103,8 @@ export const finderApi = {
   importFile: (path: string) => invoke<string>("finder_import", { path }),
   /** Save a finder as finder.onnx in a folder (for the repository); says what was written. */
   exportFinder: (id: string | null, folder: string) => invoke<string>("finder_export", { id, folder }),
+  /** "Use it anyway": save the finder the last run made, although it was not clearly better, and switch to it. Returns its id. */
+  keepAnyway: () => invoke<string>("finder_keep_anyway"),
 
   pickFile: async (title: string): Promise<string | null> => {
     const r = await open({ directory: false, multiple: false, title, filters: [{ name: "Stamp finder (ONNX)", extensions: ["onnx"] }] });
