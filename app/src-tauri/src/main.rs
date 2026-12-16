@@ -57,6 +57,7 @@ fn main() {
             commands::work::work_check,
             commands::work::work_restore,
             commands::work::work_forget,
+            commands::backup::backup_data,
             commands::spots::remember_spot,
             commands::spots::learn_spots,
             commands::spots::update_spots,
