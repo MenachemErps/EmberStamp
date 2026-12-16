@@ -123,9 +123,17 @@ class Store extends EventTarget {
       this.scanning = true;
       this.lastFinishedCancelled = false;
       this.progress = { done: 0, total, aiCalls: 0 };
+      // A new read replaces the whole list in the app, so nothing from the last one may stay. Reading the SAME folder again
+      // gives the same paths, so the path check below is not enough to tell last time's records from this time's: one that
+      // said "confirmed" would have been kept on screen although the app's own list had been reset to "pending".
+      this.records = [];
+      this.selectedId = null;
+      this.recordsChanged = false;
+      this.emit();
       void api.getRecords().then((fresh) => {
-        // Photos read while this list was on its way already arrived as scan-item events; keep
-        // those rather than going back to "pending" (they were shown as never read before).
+        // Photos read while this list was on its way already arrived as scan-item events (the list was emptied above, so
+        // anything in it now is from THIS read); keep those rather than going back to "pending" (they were shown as
+        // never read before).
         const merged = fresh.map((f) => {
           const have = this.records[f.id];
           return have && have.path === f.path && have.status !== "pending" && f.status === "pending" ? have : f;
