@@ -5,7 +5,7 @@ teach_finder.py - teach the stamp finder (the YOLO model that says WHERE the sta
 Emberstamp writes boxes.csv next to labels.csv in its teaching folder: for every photo you confirm, where on the
 whole photo the stamp is. This script turns those boxes into a training set, fine-tunes the finder from where it
 is now (it never starts from scratch), tests the old and the new finder on the same photos neither trained on, and
-only writes finder.onnx when the new one is at least as good.
+only writes finder.onnx when the new one is clearly better.
 
     python teach_finder.py "<teaching folder>"
     python teach_finder.py "<teaching folder>" --prepare-only      # just build and check the training set
@@ -24,7 +24,7 @@ What it reads and writes:
       train/weights/      last.pt is saved after every round, best.pt whenever it improves (so a stop loses little)
       report.txt          old finder vs new finder on the test photos
       result.json         the same numbers, for the app
-      finder.onnx         only when the new finder is clearly better than the old one (see BETTER below)
+      finder.onnx         only when the new finder is clearly better than the old one (see BETTER_MAP50 below)
 
 Which photos are kept aside to test with is decided by the photo's file name with the same fixed formula the app
 uses for the reader (one photo in five), so the two never disagree and adding photos never moves one across.
@@ -48,10 +48,12 @@ from pathlib import Path
 HF_REPO = "pike00/yolo-date-stamp-detector"
 TRUSTED = {"marked", "read", "enhanced"}
 MAX_SIDE = 1280          # photos are shrunk to this long side for training (the finder looks at 640 anyway)
-MIN_TRAIN, MIN_TEST = 40, 10
+# A test set of ten photos cannot tell a real gain from luck (one photo is 10%), so a run needs a few more.
+MIN_TRAIN, MIN_TEST = 60, 20
 # The new finder only replaces the old one when it is clearly better on photos neither trained on:
-BETTER_MAP50 = 0.005     # mAP@0.5 must go up by at least this much ...
-RECALL_SLACK = 0.01      # ... and the share of stamps found may not drop by more than this
+BETTER_MAP50 = 0.01      # mAP@0.5 must go up by at least this much ...
+RECALL_SLACK = 0.01      # ... the share of stamps found may not drop by more than this ...
+PRECISION_SLACK = 0.03   # ... and the share of its boxes that are right may not drop by more than this
 
 MACHINE = False          # --machine: print @@ lines the app reads for its progress bar
 
@@ -115,6 +117,19 @@ def sensible(r) -> bool:
             and r["x"] + r["w"] <= r["width"] and r["y"] + r["h"] <= r["height"])
 
 
+def to_rgb(im):
+    """8-bit RGB the way the app decodes it. The app keeps the top 8 bits of a 16-bit picture; Pillow's own
+    conversion would clip it to white."""
+    if im.mode.startswith("I"):
+        import numpy as np
+        a = np.asarray(im).astype("float32")
+        if a.size and a.max() > 255:
+            a = a / 256.0
+        from PIL import Image as _Image
+        return _Image.fromarray(a.clip(0, 255).astype("uint8"), "L").convert("RGB")
+    return im.convert("RGB")
+
+
 def out_name(photo: str) -> str:
     stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in Path(photo).stem)[:60] or "photo"
     return f"{stem}_{hashlib.sha1(photo.lower().encode('utf-8')).hexdigest()[:8]}"
@@ -123,14 +138,14 @@ def out_name(photo: str) -> str:
 # ------------------------------------------------------------------------------------------ the training set
 
 def build_dataset(folders, out: Path, all_kinds: bool):
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     seen, chosen, left_out = set(), [], []
     found_any = False
     for folder in folders:
         rows = read_boxes(folder)
         if rows is None:
-            print(f"  {folder}: no boxes.csv here (the app writes it once you confirm photos with this version)")
+            print(f"  {folder}: no boxes.csv here (the app writes it when you confirm a photo with 'Save stamp crops' on)")
             continue
         found_any = True
         for r in rows:
@@ -148,8 +163,9 @@ def build_dataset(folders, out: Path, all_kinds: bool):
             else:
                 chosen.append(r)
     if not found_any:
-        die("None of those folders has a boxes.csv yet. Confirm photos in Emberstamp with 'Keep a picture of every "
-            "stamp I confirm' on (or press 'Add the dates I already confirmed'), then run this again.")
+        die("None of those folders has a boxes.csv yet. In Emberstamp turn on 'Save stamp crops when I confirm a date' "
+            "(Settings > Teach the reader) and confirm photos - or press 'Save all confirmed now' for the photos that are "
+            "open - then run this again.")
 
     ds = out / "dataset"
     for sub in ("images/train", "images/val", "labels/train", "labels/val"):
@@ -171,7 +187,7 @@ def build_dataset(folders, out: Path, all_kinds: bool):
                         if abs(w / h - r["width"] / r["height"]) > 0.01:
                             left_out.append(f"{name}: the photo changed shape since its box was saved")
                             continue
-                    im = im.convert("RGB")
+                    im = to_rgb(im)
                     scale = min(1.0, MAX_SIDE / max(w, h))
                     if scale < 1.0:
                         im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
@@ -201,11 +217,16 @@ def build_dataset(folders, out: Path, all_kinds: bool):
                 p.unlink(missing_ok=True)
                 (ds / "labels" / side / f"{p.stem}.txt").unlink(missing_ok=True)
 
+    # Ultralytics keeps a cache of the labels and trusts it when the file SIZES are unchanged. A box moved by a few
+    # pixels writes the same number of characters, so without this the old box would be trained on.
+    for cache in (ds / "labels").glob("*.cache"):
+        cache.unlink(missing_ok=True)
+
     (ds / "data.yaml").write_text(
         f"path: {ds.resolve().as_posix()}\ntrain: images/train\nval: images/val\nnames:\n  0: date_stamp\n", encoding="utf-8")
     (out / "left_out.txt").write_text("\n".join(left_out) + ("\n" if left_out else ""), encoding="utf-8")
     print(f"Training set: {n['train']} photos to practise on, {n['val']} kept aside to test with "
-          f"({marked} with a box you drew). {len(left_out)} left out - reasons in {out / 'left_out.txt'}")
+          f"({marked} marked by hand or by the finder). {len(left_out)} left out - reasons in {out / 'left_out.txt'}")
     return ds / "data.yaml", n
 
 
@@ -230,6 +251,26 @@ def score(weights, data_yaml, imgsz, batch):
     from ultralytics import YOLO
     m = YOLO(str(weights)).val(data=str(data_yaml), imgsz=imgsz, batch=batch, workers=0, plots=False, verbose=False)
     return {"map50": float(m.box.map50), "map": float(m.box.map), "precision": float(m.box.mp), "recall": float(m.box.mr)}
+
+
+def export_onnx(weights, imgsz):
+    """Export the way the build does (tools/finder/export_finder.py): opset 12 and the classic output layout first,
+    because that is what the program's own ONNX runtime is known to load. A finder that cannot be loaded there is
+    thrown away only after hours of teaching, so use the same recipe."""
+    from ultralytics import YOLO
+    last = None
+    for opset in (12, 17):
+        for extra in ({"end2end": False}, {}):
+            for simplify in (True, False):
+                try:
+                    path = YOLO(str(weights)).export(format="onnx", imgsz=imgsz, opset=opset, simplify=simplify,
+                                                     dynamic=False, batch=1, **extra)
+                    print(f"exported with opset {opset} {extra} simplify={simplify}", flush=True)
+                    return Path(path)
+                except Exception as e:  # try the next combination
+                    last = e
+                    print(f"export failed with opset {opset} {extra} simplify={simplify}: {e!r}", flush=True)
+    raise RuntimeError(f"could not export the finder to ONNX: {last!r}")
 
 
 def metrics_line(m):
@@ -265,6 +306,13 @@ def main():
     if not a.resume and (out / "train").is_dir():
         shutil.rmtree(out / "train", ignore_errors=True)
 
+    if not a.prepare_only:
+        try:
+            import ultralytics  # noqa: F401
+            import huggingface_hub  # noqa: F401
+        except ImportError:
+            die("Missing a library. In a command prompt run: pip install ultralytics huggingface_hub onnx onnxslim")
+
     started = time.time()
     say("STAGE", "prepare|Getting your photos ready")
     if not MACHINE:
@@ -277,10 +325,7 @@ def main():
         print(f"Done. Look through {out / 'dataset'} if you like; run again without --prepare-only to train.")
         return
 
-    try:
-        from ultralytics import YOLO
-    except ImportError:
-        die("Missing a library. In a command prompt run: pip install ultralytics huggingface_hub onnx onnxslim")
+    from ultralytics import YOLO
 
     base = base_weights(a.base)
     say("STAGE", "baseline|Testing the finder you have now")
@@ -303,8 +348,9 @@ def main():
             model.add_callback("on_fit_epoch_end", epoch_callback)
         model.train(
             data=str(data_yaml), epochs=a.epochs, imgsz=a.imgsz, batch=a.batch, workers=0,
-            project=str(out), name="train", exist_ok=True, patience=15, seed=0, deterministic=True,
-            lr0=0.001, warmup_epochs=1, close_mosaic=5, mosaic=0.5,
+            project=str(out), name="train", exist_ok=True, patience=15, seed=0,
+            # optimizer="auto" would pick its own learning rate and ignore lr0; fine-tuning needs a small, known one
+            optimizer="AdamW", lr0=0.0005, lrf=0.1, warmup_epochs=1, close_mosaic=5, mosaic=0.5,
             # a stamp is never mirrored or tilted on a print, so the picture is not either
             fliplr=0.0, flipud=0.0, degrees=0.0, plots=False,
         )
@@ -315,7 +361,9 @@ def main():
     print("Testing the new finder on the same test photos ...", flush=True)
     after = score(best, data_yaml, a.imgsz, a.batch)
 
-    better = after["map50"] >= before["map50"] + BETTER_MAP50 and after["recall"] >= before["recall"] - RECALL_SLACK
+    better = (after["map50"] >= before["map50"] + BETTER_MAP50
+              and after["recall"] >= before["recall"] - RECALL_SLACK
+              and after["precision"] >= before["precision"] - PRECISION_SLACK)
     verdict = ("The new finder is clearly better on the test photos." if better else
                "The new finder is NOT clearly better on the test photos, so no finder.onnx was written and nothing changes. "
                "More photos with boxes you drew (M in Review) usually help most.")
@@ -332,18 +380,23 @@ def main():
     print(report, flush=True)
 
     wrote = False
+    export_error = ""
     if better:
         say("STAGE", "export|Saving the new finder")
         print("Exporting to ONNX (the format the app runs) ...", flush=True)
-        exported = Path(YOLO(str(best)).export(format="onnx", imgsz=a.imgsz, dynamic=False, simplify=True))
-        target = out / "finder.onnx"
-        shutil.copyfile(exported, target)
-        wrote = True
-        print(f"Done: {target}", flush=True)
+        try:
+            exported = export_onnx(best, a.imgsz)
+            target = out / "finder.onnx"
+            shutil.copyfile(exported, target)
+            wrote = True
+            print(f"Done: {target}", flush=True)
+        except Exception as e:  # the teaching worked; do not lose that news
+            export_error = str(e)
+            print(export_error, flush=True)
     (out / "result.json").write_text(json.dumps({
         "trainPhotos": n["train"], "testPhotos": n["val"],
         "before": metrics_line(before), "after": metrics_line(after),
-        "better": bool(better), "onnx": wrote, "base": str(base),
+        "better": bool(better), "onnx": wrote, "exportError": export_error, "base": str(base),
         "minutes": round((time.time() - started) / 60, 1), "message": verdict,
     }, indent=2), encoding="utf-8")
 
