@@ -1,6 +1,7 @@
 //! The functions the web UI can call (`invoke("name", {...})`). They only unpack arguments and
 //! hand the work to `services`; anything slow runs on a blocking worker, never the UI thread.
 
+pub mod crops;
 pub mod export;
 pub mod finder;
 pub mod library;
