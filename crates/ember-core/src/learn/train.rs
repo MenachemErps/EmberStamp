@@ -61,10 +61,19 @@ impl Config {
         Config { lrs: vec![1.5e-4, 4e-5], max_steps: 1200, max_minutes: 22.0, eval_every: 100, patience: 4, batch: 32, frozen: 3, threads, seed: 1 }
     }
 
-    /// A longer run that also adjusts the first layers.
+    /// The long run: up to 6000 steps (the length of a full run of `train_stamps.py`), every layer adjusted, and
+    /// more patience before it stops for lack of progress.
     pub fn thorough(threads: usize) -> Config {
-        Config { lrs: vec![2e-4, 6e-5], max_steps: 3000, max_minutes: 50.0, eval_every: 150, patience: 5, batch: 32, frozen: 0, threads, seed: 1 }
+        Config { lrs: vec![2e-4, 6e-5], max_steps: 6000, max_minutes: 150.0, eval_every: 200, patience: 8, batch: 32, frozen: 0, threads, seed: 1 }
     }
+}
+
+/// The time an attempt may take: the first gets three quarters of what is left (a second attempt only runs if the
+/// first found nothing better), any later one gets the rest. Never less than half a minute.
+pub fn attempt_budget(total_secs: f32, used_secs: f32, attempt: usize, attempts: usize) -> f32 {
+    let left = (total_secs - used_secs).max(0.0);
+    let share = if attempt == 0 && attempts > 1 { left * 0.75 } else { left };
+    share.max(30.0)
 }
 
 /// What the window is told while it runs.
@@ -399,7 +408,6 @@ pub fn run(base: &[u8], ds: &Loaded, opts: &EngineOptions, cfg: &Config, cancel:
     let mut best_score = score0;
     let mut best_bytes: Vec<u8> = base.to_vec();
     let mut best_ok: Vec<bool> = ok0.clone();
-    let mut best_net_params: Option<Params> = None;
     let mut total_steps = 0usize;
     let mut attempts_used = 0usize;
     let mut cancelled = false;
@@ -420,7 +428,7 @@ pub fn run(base: &[u8], ds: &Loaded, opts: &EngineOptions, cfg: &Config, cancel:
         prog.attempt = attempts_used;
         let mut params = base_params.clone();
         let mut opt = AdamW::new();
-        let budget = (cfg.max_minutes * 60.0 / cfg.lrs.len() as f32).max(30.0);
+        let budget = attempt_budget(cfg.max_minutes * 60.0, started.elapsed().as_secs_f32(), ai, cfg.lrs.len());
         let t0 = Instant::now();
         let mut stale = 0usize;
         let mut local_best: Option<usize> = None;
@@ -495,7 +503,6 @@ pub fn run(base: &[u8], ds: &Loaded, opts: &EngineOptions, cfg: &Config, cancel:
                         best_score = sc;
                         best_bytes = bytes;
                         best_ok = ok;
-                        best_net_params = Some(params.clone());
                     }
                     prog.held_best = frac(best_score);
                     prog.history.push((step_offset + step, prog.held_now));
@@ -525,7 +532,6 @@ pub fn run(base: &[u8], ds: &Loaded, opts: &EngineOptions, cfg: &Config, cancel:
                     best_score = sc;
                     best_bytes = bytes;
                     best_ok = ok;
-                    best_net_params = Some(params.clone());
                 }
                 prog.held_best = frac(best_score);
                 prog.history.push((prog.step, prog.held_now));
@@ -547,7 +553,6 @@ pub fn run(base: &[u8], ds: &Loaded, opts: &EngineOptions, cfg: &Config, cancel:
     } else {
         fp0
     };
-    let _ = best_net_params;
     Ok(Outcome {
         best: best_bytes,
         improved,
@@ -598,6 +603,25 @@ mod tests {
     }
 
     #[test]
+    fn the_runs_have_the_lengths_the_window_promises() {
+        assert_eq!(Config::quick(1).max_steps, 1200);
+        assert_eq!(Config::thorough(1).max_steps, 6000);
+        assert_eq!(Config::thorough(1).frozen, 0);
+    }
+
+    #[test]
+    fn the_first_attempt_gets_most_of_the_time() {
+        // 150 minutes, nothing used yet, two attempts: the first may use 75%
+        assert!((attempt_budget(9000.0, 0.0, 0, 2) - 6750.0).abs() < 1e-3);
+        // the second gets whatever is left
+        assert!((attempt_budget(9000.0, 6000.0, 1, 2) - 3000.0).abs() < 1e-3);
+        // one attempt only: all of it
+        assert!((attempt_budget(9000.0, 0.0, 0, 1) - 9000.0).abs() < 1e-3);
+        // never less than half a minute
+        assert!((attempt_budget(60.0, 59.0, 1, 2) - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn the_gate_wants_a_clear_gain_on_enough_stamps() {
         let n = 100usize;
         let mk = |ok: &dyn Fn(usize) -> bool| -> Vec<bool> { (0..n).map(|i| ok(i)).collect() };
@@ -607,7 +631,7 @@ mod tests {
         let g = gate(&before, &after, 0, 0);
         assert!(g.passed, "{}", g.reason);
         assert_eq!((g.fixed, g.broken), (10, 1));
-        // 3 fixed, 0 broken on 100 stamps: below the 2% margin? margin is max(2, 2) = 2, so 3 passes
+        // 3 fixed, 0 broken on 100 stamps: the margin is max(2, 2) = 2, so 3 passes
         let after = mk(&|i| i < 83);
         assert!(gate(&before, &after, 0, 0).passed);
         // 2 fixed, 1 broken: not clear
