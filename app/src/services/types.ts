@@ -75,6 +75,8 @@ export interface PhotoRecord {
   hinted: boolean;
   /** Why there is no date, when the reader saw one outside the years you set. */
   note: string | null;
+  /** Why this photo is waiting for you, in the engine's own words (the sentence the log's verdict line has). Only a "check" photo has one. */
+  why?: string | null;
 }
 
 export type DateOrder = "auto" | "mdy" | "dmy" | "ymd";
