@@ -28,4 +28,5 @@ runs/
 *.log
 .DS_Store
 Thumbs.db
+*.retrodate-tmp
 *.emberstamp-tmp
