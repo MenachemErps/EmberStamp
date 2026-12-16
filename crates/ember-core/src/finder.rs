@@ -1,7 +1,7 @@
 //! The stamp finder: a trained object detector that says where on a whole scan the date stamp is.
 //!
-//! It is the YOLO model that Will Pike fine-tuned on about 3,000 hand-labelled scans of 1980s-2000s
-//! family photos with orange LED date stamps (Hugging Face: pike00/yolo-date-stamp-detector,
+//! The finder built into the program is the YOLO model that Will Pike fine-tuned on about 3,000 hand-labelled
+//! scans of 1980s-2000s family photos with orange LED date stamps (Hugging Face: pike00/yolo-date-stamp-detector,
 //! AGPL-3.0, see docs/THIRD-PARTY.md). It draws one box around the stamp, or none when the print
 //! has no stamp. Its published numbers on 663 held-out scans: precision 0.959, recall 0.961.
 //!
@@ -9,6 +9,12 @@
 //! to ONNX (`tools/finder/export_finder.py`) and `build.rs` embeds the result as
 //! `assets/finder.onnx`. Without that file [`detect`] returns `None` and the engine works exactly
 //! as it did before. The model runs here with `tract`, a pure-Rust ONNX runtime.
+//!
+//! **Your own finder.** [`install_override`] switches the engine to another finder file at run time, the way
+//! `stampnet::install_override` does for the reader: the file is loaded and tried on a blank picture first, and
+//! it is only used if that works. While one is installed it is asked first; if it ever fails on a photo, the
+//! built-in finder answers instead, so a bad file can never leave a photo unread. [`clear_override`] goes back to the
+//! built-in finder, which is always the default.
 //!
 //! The scan is shrunk to fit 640 x 640 (keeping its shape, padded with grey), the network gives
 //! boxes, and the boxes are mapped back to full-scan pixels. Both ONNX output layouts a YOLO export
@@ -18,7 +24,8 @@
 use crate::model::Rect;
 use image::RgbImage;
 use std::cmp::Ordering;
-use std::sync::OnceLock;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, OnceLock, RwLock};
 use tract_onnx::prelude::*;
 
 /// Side of the square picture the network sees (it was trained and exported at 640).
@@ -82,16 +89,82 @@ fn model() -> &'static Result<Runner, String> {
     })
 }
 
+/// The finder built into the program.
 fn runner() -> Option<&'static Runner> {
     model().as_ref().ok()
 }
 
-/// True when a finder is bundled in this build and loaded.
-pub fn available() -> bool {
+// ------------------------------------------------------------------------------------------ your own finder
+
+/// The finder you taught (or loaded from a file), when one is in use. `None` means the built-in one is used.
+static CUSTOM: RwLock<Option<Arc<Runner>>> = RwLock::new(None);
+
+fn custom_runner() -> Option<Arc<Runner>> {
+    CUSTOM.read().ok().and_then(|g| (*g).clone())
+}
+
+/// A blank grey picture is run through the model, and the shape of what comes out must be one of the two
+/// layouts [`decode`] understands. A file that is not a finder (or not one this program can run) fails here, with
+/// the reason, before it can be used on a photo.
+fn smoke(run: &Runner) -> Result<(), String> {
+    let data = vec![114.0f32 / 255.0; 3 * SIZE * SIZE];
+    let (shape, out) = std::panic::catch_unwind(AssertUnwindSafe(|| run(data.as_slice())))
+        .map_err(|_| "the model crashed when it was tried".to_string())??;
+    let dims: &[usize] = if shape.len() == 3 && shape[0] == 1 { &shape[1..] } else { &shape[..] };
+    if dims.len() != 2 {
+        return Err(format!("the model gives an output of shape {shape:?}, which this program cannot read as boxes"));
+    }
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err("the model gave numbers that are not finite on a blank picture".to_string());
+    }
+    let _ = decode(&shape, &out, CONF_MIN);
+    Ok(())
+}
+
+fn load_checked(bytes: &[u8]) -> Result<Runner, String> {
+    if bytes.is_empty() {
+        return Err("the file is empty".to_string());
+    }
+    let run = std::panic::catch_unwind(|| load(bytes)).unwrap_or_else(|_| Err("the model loader crashed".to_string()))?;
+    smoke(&run)?;
+    Ok(run)
+}
+
+/// Whether `bytes` is a finder this program can run (nothing is installed).
+pub fn check(bytes: &[u8]) -> Result<(), String> {
+    load_checked(bytes).map(|_| ())
+}
+
+/// Use the finder in `bytes` from now on (until [`clear_override`]). Nothing changes if it cannot be loaded.
+pub fn install_override(bytes: &[u8]) -> Result<(), String> {
+    let run = load_checked(bytes)?;
+    let mut g = CUSTOM.write().unwrap_or_else(|e| e.into_inner());
+    *g = Some(Arc::new(run));
+    Ok(())
+}
+
+/// Go back to the finder built into the program.
+pub fn clear_override() {
+    let mut g = CUSTOM.write().unwrap_or_else(|e| e.into_inner());
+    *g = None;
+}
+
+/// True while your own finder is in use instead of the built-in one.
+pub fn using_override() -> bool {
+    custom_runner().is_some()
+}
+
+/// True when the finder built into this build is there and loaded.
+pub fn bundled_available() -> bool {
     runner().is_some()
 }
 
-/// Why a bundled finder could not be loaded (`None` when none is bundled or it loaded fine).
+/// True when some finder (yours or the built-in one) can answer.
+pub fn available() -> bool {
+    using_override() || bundled_available()
+}
+
+/// Why the bundled finder could not be loaded (`None` when none is bundled or it loaded fine).
 pub fn load_error() -> Option<&'static str> {
     if MODEL_BYTES.is_empty() {
         return None;
@@ -217,31 +290,53 @@ fn to_image_rect(b: &RawBox, lb: &Letterbox, w: u32, h: u32) -> Option<Rect> {
     Some(Rect::new(x1 as u32, y1 as u32, rw as u32, rh as u32))
 }
 
+/// Run one finder; `None` (with a note on stderr) if it fails or crashes.
+fn try_run(run: &Runner, input: &[f32]) -> Option<(Vec<usize>, Vec<f32>)> {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| run(input))) {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) => {
+            eprintln!("stamp finder failed: {e}");
+            None
+        }
+        Err(_) => {
+            eprintln!("stamp finder crashed");
+            None
+        }
+    }
+}
+
 /// Where the stamp is on a whole scan.
 ///
 /// - `None`: no finder in this build (or it failed), so nothing can be said.
 /// - `Some(empty)`: the finder looked and sees no stamp.
 /// - `Some(boxes)`: stamps it saw, most confident first (at most three).
+///
+/// Your own finder answers when one is in use; if it fails on this scan the built-in one answers instead.
 pub fn detect(img: &RgbImage) -> Option<Vec<Detection>> {
-    let run = runner()?;
+    let custom = custom_runner();
+    let bundled = runner();
+    if custom.is_none() && bundled.is_none() {
+        return None;
+    }
     let (w, h) = img.dimensions();
     if w < 16 || h < 16 {
         return Some(Vec::new());
     }
     let lb = letterbox_for(w, h);
     let input = input_data(img, &lb);
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(input.as_slice())));
-    let (shape, out) = match res {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => {
-            eprintln!("stamp finder failed: {e}");
-            return None;
+    let mut answer: Option<(Vec<usize>, Vec<f32>)> = None;
+    if let Some(c) = custom.as_ref() {
+        answer = try_run(&**c, input.as_slice());
+        if answer.is_none() {
+            eprintln!("your own stamp finder could not read this photo; the built-in one is used for it");
         }
-        Err(_) => {
-            eprintln!("stamp finder crashed");
-            return None;
+    }
+    if answer.is_none() {
+        if let Some(b) = bundled {
+            answer = try_run(b, input.as_slice());
         }
-    };
+    }
+    let (shape, out) = answer?;
     let mut dets: Vec<Detection> = nms(decode(&shape, &out, CONF_MIN), NMS_IOU)
         .iter()
         .filter_map(|b| to_image_rect(b, &lb, w, h).map(|rect| Detection { rect, conf: b[4].min(1.0) }))
@@ -253,6 +348,10 @@ pub fn detect(img: &RgbImage) -> Option<Vec<Detection>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Tests that install or clear the finder in use must not overlap.
+    static OVERRIDE_TESTS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn decodes_end_to_end_rows() {
@@ -325,6 +424,7 @@ mod tests {
 
     #[test]
     fn no_model_means_unavailable_not_no_stamp() {
+        let _g = OVERRIDE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         if MODEL_BYTES.is_empty() {
             let img = RgbImage::from_pixel(400, 300, image::Rgb([120, 110, 100]));
             assert!(detect(&img).is_none());
@@ -347,5 +447,35 @@ mod tests {
         let d = detect(&img).expect("the finder ran");
         eprintln!("finder on blank paper: {} boxes in {:?}", d.len(), started.elapsed());
         assert!(d.len() <= 1, "blank paper should not look like a stamp: {d:?}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_finder_is_refused_and_changes_nothing() {
+        let _g = OVERRIDE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = using_override();
+        assert!(install_override(b"this is not an onnx model").is_err());
+        assert!(check(b"").is_err());
+        assert!(check(&[0u8; 64]).is_err());
+        assert_eq!(using_override(), before, "a refused file must not switch the finder");
+    }
+
+    /// Your own finder takes over, answers, and is put away again - the built-in one is the default throughout.
+    #[test]
+    fn your_own_finder_can_be_switched_on_and_off() {
+        let _g = OVERRIDE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        if MODEL_BYTES.is_empty() {
+            eprintln!("no finder bundled in this build; skipping");
+            return;
+        }
+        clear_override();
+        assert!(!using_override(), "the built-in finder is the default");
+        assert!(check(MODEL_BYTES).is_ok());
+        install_override(MODEL_BYTES).expect("the bundled finder is a valid finder file");
+        assert!(using_override() && available());
+        let img = RgbImage::from_pixel(1800, 1200, image::Rgb([120, 110, 100]));
+        assert!(detect(&img).is_some(), "the installed finder answers");
+        clear_override();
+        assert!(!using_override() && bundled_available());
+        assert!(detect(&img).is_some(), "the built-in finder answers again");
     }
 }
