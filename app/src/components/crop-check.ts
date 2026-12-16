@@ -131,7 +131,7 @@ export class CropCheck extends LitElement {
     }
   }
 
-  private async remove() {
+  private async deleteCrop() {
     const it = this.items[0];
     if (!it || this.busy) return;
     this.busy = true;
@@ -188,7 +188,7 @@ export class CropCheck extends LitElement {
             ></md-outlined-text-field>
             <div class="btns">
               <md-filled-button ?disabled=${this.busy || !this.url} @click=${() => void this.accept()}><md-icon slot="icon">check</md-icon>Looks right</md-filled-button>
-              <md-outlined-button ?disabled=${this.busy} @click=${() => void this.remove()}><md-icon slot="icon">delete</md-icon>Wrong spot - delete</md-outlined-button>
+              <md-outlined-button ?disabled=${this.busy} @click=${() => void this.deleteCrop()}><md-icon slot="icon">delete</md-icon>Wrong spot - delete</md-outlined-button>
               <md-text-button ?disabled=${this.busy || this.items.length < 2} @click=${() => this.skip()}>Skip</md-text-button>
               <md-text-button @click=${() => this.closeIt()}>Close</md-text-button>
             </div>`
