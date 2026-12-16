@@ -112,6 +112,11 @@ pub struct PhotoRecord {
     /// A line to show under the date: why there is no date when the reader saw one outside the year range.
     #[serde(default)]
     pub note: Option<String>,
+    /// Why this photo is waiting in Review, in the engine's own words (the same sentence the log's `verdict:` line has),
+    /// for the stamp panel to show. Set by the scan when the photo is "check"; dropped as soon as a later change replaces
+    /// the reading it explains (see [`AppState::update_record`]), so it is never about a reading that is no longer the best.
+    #[serde(default)]
+    pub why: Option<String>,
 }
 
 impl PhotoRecord {
@@ -136,8 +141,15 @@ impl PhotoRecord {
             swapped: false,
             hinted: false,
             note: None,
+            why: None,
         }
     }
+}
+
+/// What identifies the reading a photo's [`why`](PhotoRecord::why) explains: what the best reading says, how sure it is
+/// and where its box is.
+fn reading_id(r: &PhotoRecord) -> Option<(String, Option<String>, u32, ember_core::Rect)> {
+    r.analysis.as_ref().and_then(|a| a.best.as_ref()).map(|b| (b.text.clone(), b.date.clone(), b.confidence.to_bits(), b.stamp))
 }
 
 /// The file the remembered stamp spots live in. They are kept apart from the settings file on purpose:
@@ -235,12 +247,20 @@ impl AppState {
     /// this is also where your decisions are remembered (see `services/saved_work.rs`): when what the change did to the photo
     /// was to change YOUR decision about it (a date confirmed, a photo left undated, a turn, one of those undone), a line is
     /// written. A change that is not a decision - a reading, an export - writes nothing.
+    ///
+    /// It is also where a photo's [`why`](PhotoRecord::why) is kept honest: when a change replaces the reading the reason
+    /// explains (a box you drew, a second read with the neighbours' help) and did not set a new reason itself, the old one
+    /// is dropped rather than left describing a reading that is gone.
     pub fn update_record<F: FnOnce(&mut PhotoRecord)>(&self, id: usize, f: F) -> Result<PhotoRecord, String> {
         let (out, changed) = {
             let mut recs = self.records.lock().map_err(|_| "busy".to_string())?;
             let r = recs.get_mut(id).ok_or_else(|| format!("no photo #{id}"))?;
             let before = saved_work::decision_of(r);
+            let (why_before, reading_before) = (r.why.clone(), reading_id(r));
             f(r);
+            if r.why == why_before && reading_id(r) != reading_before {
+                r.why = None;
+            }
             let changed = saved_work::decision_of(r) != before;
             (r.clone(), changed)
         };
@@ -261,7 +281,11 @@ impl AppState {
                 return Err("the photos were replaced while this was being read".to_string());
             }
             let before = saved_work::decision_of(r);
+            let (why_before, reading_before) = (r.why.clone(), reading_id(r));
             f(r);
+            if r.why == why_before && reading_id(r) != reading_before {
+                r.why = None;
+            }
             let changed = saved_work::decision_of(r) != before;
             (r.clone(), changed)
         };
@@ -305,12 +329,32 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ember_core::{Rect, Reading, Status};
 
     fn state(tag: &str) -> AppState {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("ember-state-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         AppState::load(dir)
+    }
+
+    /// An analysis whose best reading says `text` (the shape the engine's own tests build).
+    fn analysis_saying(text: &str) -> Analysis {
+        let best: Reading = serde_json::from_value(serde_json::json!({
+            "text": text, "date": "1998-07-15", "order": "MDY", "alternatives": [], "confidence": 0.5, "strength": 0.5,
+            "corner": "bottom-right", "stamp": { "x": 10, "y": 20, "w": 90, "h": 14 }, "rotation": 0
+        }))
+        .expect("a Reading");
+        Analysis {
+            width: 600,
+            height: 400,
+            print_rect: Rect::new(0, 0, 600, 400),
+            windows: Vec::new(),
+            best: Some(best.clone()),
+            candidates: vec![best],
+            status: Status::Check,
+            elapsed_ms: 0,
+        }
     }
 
     #[test]
@@ -336,5 +380,35 @@ mod tests {
         let names: Vec<String> = std::fs::read_dir(&s.config_dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert!(names.iter().any(|n| n == SPOTS_FILE), "{names:?}");
         assert!(names.iter().all(|n| !n.ends_with(".tmp")), "no temporary file is left: {names:?}");
+    }
+
+    #[test]
+    fn a_reason_is_dropped_when_the_reading_it_explains_is_replaced_but_not_when_something_else_changes() {
+        let s = state("why");
+        *s.records.lock().unwrap() = vec![PhotoRecord::new(0, PathBuf::from("a.jpg"))];
+        // the scan gives the photo its reading and its reason in one go: both are kept
+        s.update_record(0, |r| {
+            r.analysis = Some(analysis_saying("7 15 '98"));
+            r.why = Some("the stamp finder saw no stamp on this photo".into());
+        })
+        .unwrap();
+        assert!(s.record(0).unwrap().why.is_some());
+        // something that is not the reading (an export, a date typed): the reason stays
+        s.update_record(0, |r| r.exported_to = Some("x".into())).unwrap();
+        s.update_record(0, |r| r.date = Some("1998-07-15".into())).unwrap();
+        assert!(s.record(0).unwrap().why.is_some());
+        // the same reading written back: still the same reading
+        s.update_record(0, |r| r.analysis = Some(analysis_saying("7 15 '98"))).unwrap();
+        assert!(s.record(0).unwrap().why.is_some());
+        // a different reading takes its place (a box you drew, a re-read): the old reason is gone
+        s.update_record_if(0, "a.jpg", |r| r.analysis = Some(analysis_saying("7 16 '98"))).unwrap();
+        assert!(s.record(0).unwrap().why.is_none());
+        // a change that replaces the reading AND gives a new reason keeps the new one
+        s.update_record(0, |r| {
+            r.analysis = Some(analysis_saying("7 17 '98"));
+            r.why = Some("new".into());
+        })
+        .unwrap();
+        assert_eq!(s.record(0).unwrap().why.as_deref(), Some("new"));
     }
 }
