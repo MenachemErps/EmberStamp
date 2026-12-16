@@ -20,9 +20,15 @@
 //! * the reading came from a brightened copy of the box (the optional brightened read) and the date you
 //!   confirmed is the one it read -> the reading is the label (`how=enhanced`). The crop is still cut from
 //!   the ORIGINAL pixels: brightened pictures are never saved as training data;
+//! * a box you drew, but the reader misread it (you confirmed a different date): the picture IS the stamp, so your
+//!   date is right. When the reader's own text has the same shape as a stamp (three groups, the year's apostrophe where
+//!   the stamp's order puts it) your date is written the way that stamp prints it and trusted (`how=marked`); when it does
+//!   not, the app is only guessing the layout, so the label gets a `?` and waits for a look;
 //! * otherwise (you typed a different date) the reader may have cut the wrong place, so the label is
 //!   the date in the stamp's order with a `?` in front (`how=check`).
-//!   `train_stamps.py` leaves `?` rows out until you delete the `?` after a look.
+//!   Rows with a `?` are left out of training until you look at them (Settings > Teach the reader > Look at them): you
+//!   see the picture, fix the text if you like, and press *Looks right* (it then counts as `how=checked`), or *Wrong spot*
+//!   to delete it. `train_stamps.py` also leaves `?` rows out until you delete the `?` yourself.
 //!
 //! `boxes.csv` is kept for the stamp finder, and what it holds is decided a little differently from the reader's labels,
 //! because the finder only needs to know WHERE the stamp is, not what it says:
@@ -35,6 +41,7 @@
 
 use crate::services::{logger, marks};
 use crate::state::{AppState, PhotoRecord, ReviewStatus};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Datelike;
 use ember_core::learn::boxes;
 use ember_core::{upright_crop, EngineOptions, Reading, Rect};
@@ -237,7 +244,7 @@ pub fn save_all(app: &AppHandle) -> Result<SaveAllResult, String> {
         "Saved {} crop{}{}{}{}.",
         res.saved,
         if res.saved == 1 { "" } else { "s" },
-        if res.unsure > 0 { format!(" ({} marked ? to look at)", res.unsure) } else { String::new() },
+        if res.unsure > 0 { format!(" ({} need a quick look)", res.unsure) } else { String::new() },
         if res.without_stamp > 0 { format!(", {} had no stamp box to cut", res.without_stamp) } else { String::new() },
         if res.failed > 0 { format!(", {} failed (see the log)", res.failed) } else { String::new() },
     );
@@ -256,11 +263,10 @@ pub fn info(state: &AppState) -> TrainingInfo {
                     continue;
                 }
                 rows += 1;
-                if r.get(1).map(|t| t.contains('?')).unwrap_or(false) {
-                    unsure += 1;
-                }
             }
         }
+        // the same rows the window can show you, so the number and the list agree
+        unsure = pending_rows(Path::new(f)).len();
     }
     TrainingInfo { enabled: s.training.enabled, folder, rows, unsure }
 }
@@ -316,7 +322,9 @@ fn save_one(folder: &Path, rec: &PhotoRecord, img: &RgbImage, engine: &EngineOpt
     let row = vec![rel.clone(), text.clone(), rec.path.clone(), date.to_string(), how.to_string()];
     upsert_row(folder, &rel, Some(row))?;
     // Where the stamp is, for the finder. A box that makes no sense replaces an older one with nothing.
-    let row = choose_box(Some(best), how, drawn, mark).and_then(|(rect, turn, kind)| box_row(rec, img, rect, turn, &kind, date));
+    // A label still waiting for a look is not a trusted reading, even when you drew the box: then your box is the answer.
+    let box_how = if how == "marked" && text.starts_with('?') { "check" } else { how };
+    let row = choose_box(Some(best), box_how, drawn, mark).and_then(|(rect, turn, kind)| box_row(rec, img, rect, turn, &kind, date));
     boxes::upsert(folder, &rec.path, row)
         .map_err(|e| format!("the crop was saved, but where the stamp is was not: {e}"))?;
     Ok(if text.starts_with('?') { Saved::Unsure } else { Saved::Sure })
@@ -407,18 +415,42 @@ fn label(date: &str, best: &Reading, engine: &EngineOptions, print_long: f32, en
             (read, "read")
         });
     }
-    Some((format!("? {}", build(d, best, engine, &read)), "check"))
+    // You drew the box round this stamp, so the picture IS the stamp and your date is right - the reader only misread it.
+    // The date is written the way this stamp prints it, which is taken from the reader's own groups, so it is trusted
+    // only when those groups look like a stamp in the order the engine believes (the year's apostrophe in its place).
+    if drawn && !enhanced && usable(&read) && year_position_ok(&read, &order_of(best, engine)) {
+        return Some((build(d, best, engine, &read), "marked"));
+    }
+    let how = if drawn { "marked" } else { "check" };
+    Some((format!("? {}", build(d, best, engine, &read)), how))
+}
+
+/// The order the stamp prints its date in: what the reading says, else the setting ("auto" means the US order first).
+fn order_of(best: &Reading, engine: &EngineOptions) -> String {
+    let from_reading = best.order.as_deref().map(|o| o.to_ascii_uppercase()).filter(|o| matches!(o.as_str(), "YMD" | "MDY" | "DMY"));
+    from_reading.unwrap_or_else(|| match format!("{:?}", engine.date_order).to_ascii_lowercase().as_str() {
+        "dmy" => "DMY".to_string(),
+        "ymd" => "YMD".to_string(),
+        _ => "MDY".to_string(),
+    })
+}
+
+/// The year's apostrophe is on the group the order says holds the year: the first for year-first, else the last.
+fn year_position_ok(read: &str, order: &str) -> bool {
+    let groups: Vec<&str> = read.split(' ').collect();
+    if groups.len() != 3 {
+        return false;
+    }
+    if order == "YMD" {
+        groups[0].starts_with('\'')
+    } else {
+        groups[2].starts_with('\'')
+    }
 }
 
 /// Write the date the way this stamp prints it: its order, and leading zeros only if it uses them.
 fn build(d: chrono::NaiveDate, best: &Reading, engine: &EngineOptions, read: &str) -> String {
-    let from_reading = best.order.as_deref().map(|o| o.to_ascii_uppercase()).filter(|o| matches!(o.as_str(), "YMD" | "MDY" | "DMY"));
-    // The date order setting ("auto" means the US order first).
-    let order = from_reading.unwrap_or_else(|| match format!("{:?}", engine.date_order).to_ascii_lowercase().as_str() {
-        "dmy" => "DMY".to_string(),
-        "ymd" => "YMD".to_string(),
-        _ => "MDY".to_string(),
-    });
+    let order = order_of(best, engine);
     let zero = read.split(' ').any(|g| g.len() == 2 && g.starts_with('0'));
     let num = |v: u32| if zero { format!("{v:02}") } else { v.to_string() };
     let y = format!("'{:02}", d.year().rem_euclid(100));
@@ -428,6 +460,200 @@ fn build(d: chrono::NaiveDate, best: &Reading, engine: &EngineOptions, read: &st
         "DMY" => format!("{dd} {m} {y}"),
         _ => format!("{m} {dd} {y}"),
     }
+}
+
+// ------------------------------------------------------------------------------------------ crops waiting for a look
+
+/// One crop waiting for you to look at it (its label starts with `?`), with its picture.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCrop {
+    /// Where the picture is in the teaching folder (`crops/<name>.png`); how the other calls name it.
+    pub image: String,
+    /// The photo it was cut from.
+    pub name: String,
+    /// What the app thinks the stamp says, without the `?`. You can change it before accepting.
+    pub text: String,
+    /// The date you confirmed (`YYYY-MM-DD`).
+    pub date: String,
+    pub how: String,
+    /// Why the app was not sure, in plain words.
+    pub why: String,
+    /// The picture as a `data:` URL (empty when the file is missing).
+    pub data_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCrops {
+    /// How many are waiting in all.
+    pub total: usize,
+    /// The first few, with their pictures.
+    pub items: Vec<PendingCrop>,
+}
+
+struct RawPending {
+    image: String,
+    text: String,
+    photo: String,
+    date: String,
+    how: String,
+}
+
+/// A crop's name in the form this app writes it (`crops/<file>`), or `None` for anything else - so nothing outside the
+/// crops folder can be named, whatever the window sends.
+fn safe_crop(image: &str) -> Option<String> {
+    let k = image.trim().replace('\\', "/");
+    let name = k.strip_prefix("crops/")?;
+    if name.is_empty() || name.contains('/') || name.contains(':') || name.contains("..") {
+        return None;
+    }
+    Some(k)
+}
+
+/// The rows of labels.csv that are waiting for a look: the label starts with `?` (what the trainer leaves out) and the
+/// picture is one of the app's own crops. Older hand-made rows outside the crops folder are not touched.
+fn pending_rows(folder: &Path) -> Vec<RawPending> {
+    let Ok(text) = std::fs::read_to_string(folder.join(CSV)) else { return Vec::new() };
+    let rows = parse_csv(text.trim_start_matches('\u{feff}'));
+    let Some(first) = rows.first() else { return Vec::new() };
+    let header: Vec<String> = first.iter().map(|c| c.trim().to_lowercase()).collect();
+    let col = |name: &str| header.iter().position(|c| c == name);
+    let (ci, ct) = (col("image").unwrap_or(0), col("text").unwrap_or(1));
+    let (cp, cd, ch) = (col("photo"), col("date"), col("how"));
+    let mut out = Vec::new();
+    for r in rows.iter().skip(1) {
+        let cell = |i: usize| r.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
+        let opt = |c: Option<usize>| c.map(|i| cell(i)).unwrap_or_default();
+        let Some(image) = safe_crop(&cell(ci)) else { continue };
+        let text = cell(ct);
+        if !text.starts_with('?') {
+            continue;
+        }
+        out.push(RawPending { image, text, photo: opt(cp), date: opt(cd), how: opt(ch).to_lowercase() });
+    }
+    out
+}
+
+/// A label the way the reader is taught it: one space between the groups, and a space before the year's apostrophe.
+fn tidy_label(text: &str) -> String {
+    let cleaned = clean(text);
+    let mut out = String::with_capacity(cleaned.len() + 2);
+    let mut prev: Option<char> = None;
+    for c in cleaned.chars() {
+        if c == '\'' && prev.map_or(false, |p| p.is_ascii_digit()) {
+            out.push(' ');
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn why_text(how: &str) -> &'static str {
+    match how {
+        "check" => "You confirmed a different date than the one the reader read, so the app cannot tell whether this picture matches your date.",
+        "loose" => "The box is much taller or shorter than a row of digits, so the picture may be loose.",
+        "marked" => "You drew this box, but the reader's own text was not clear enough to copy how the date is printed, so the app guessed.",
+        _ => "The app was not sure about this one.",
+    }
+}
+
+/// The crops waiting for a look in `folder`: how many in all, and the first `limit` of them with their pictures.
+fn pending_in(folder: &Path, limit: usize) -> PendingCrops {
+    let all = pending_rows(folder);
+    let total = all.len();
+    let mut items = Vec::new();
+    for r in all.into_iter().take(limit) {
+        // a crop is a few kilobytes; a file far bigger than that is not one of ours
+        let data_url = match std::fs::read(folder.join(&r.image)) {
+            Ok(bytes) if bytes.len() <= 4_000_000 => format!("data:image/png;base64,{}", STANDARD.encode(bytes)),
+            _ => String::new(),
+        };
+        // the photo's name: what is after the last slash of either kind (a path is written with backslashes on Windows)
+        let name = r.photo.rsplit(|c: char| c == '\\' || c == '/').next().filter(|n| !n.is_empty()).map(|n| n.to_string()).unwrap_or_else(|| r.image.clone());
+        items.push(PendingCrop {
+            text: tidy_label(r.text.trim_start_matches('?')),
+            why: why_text(&r.how).to_string(),
+            image: r.image,
+            name,
+            date: r.date,
+            how: r.how,
+            data_url,
+        });
+    }
+    PendingCrops { total, items }
+}
+
+/// You looked at the crop and it shows the stamp: its box is a true place for the finder to learn from.
+fn promote_box(folder: &Path, photo: &str) {
+    let Ok(rows) = boxes::read(folder) else { return };
+    let key = path_key(photo);
+    if let Some(mut b) = rows.into_iter().find(|b| path_key(&b.photo) == key) {
+        if !b.trusted() && b.valid() {
+            b.how = "read".to_string();
+            let at = b.photo.clone();
+            let _ = boxes::upsert(folder, &at, Some(b));
+        }
+    }
+}
+
+/// You said the crop was cut from the wrong place: a box the app was unsure about goes too (one you drew stays).
+fn drop_untrusted_box(folder: &Path, photo: &str) {
+    let Ok(rows) = boxes::read(folder) else { return };
+    let key = path_key(photo);
+    if let Some(b) = rows.into_iter().find(|b| path_key(&b.photo) == key) {
+        if !b.trusted() {
+            let _ = boxes::upsert(folder, &b.photo, None);
+        }
+    }
+}
+
+/// Settle one crop waiting for a look. `accept`: its label (as given, or the app's own) goes into training; otherwise
+/// the row, its picture and an unsure box are removed. Nothing changes when the label is not three groups of digits.
+fn resolve_in(folder: &Path, image: &str, accept: bool, text: Option<&str>) -> Result<(), String> {
+    let key = safe_crop(image).ok_or_else(|| "that is not one of the app's crops".to_string())?;
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let row = pending_rows(folder)
+        .into_iter()
+        .find(|r| r.image == key)
+        .ok_or_else(|| "that crop is not waiting for a look any more".to_string())?;
+    if accept {
+        let label = tidy_label(text.unwrap_or(row.text.as_str()).trim().trim_start_matches('?'));
+        if !usable(&label) {
+            return Err("Type the stamp as three groups of digits, like 7 15 '98.".to_string());
+        }
+        // A box you drew keeps its extra weight; anything else you checked counts as an ordinary label.
+        let how = if row.how == "marked" { "marked" } else { "checked" };
+        upsert_row(folder, &key, Some(vec![key.clone(), label, row.photo.clone(), row.date.clone(), how.to_string()]))?;
+        if !row.photo.is_empty() {
+            promote_box(folder, &row.photo);
+        }
+    } else {
+        if upsert_row(folder, &key, None)? {
+            let _ = std::fs::remove_file(folder.join(&key));
+        }
+        if !row.photo.is_empty() {
+            drop_untrusted_box(folder, &row.photo);
+        }
+    }
+    Ok(())
+}
+
+fn folder_any(state: &AppState) -> Option<String> {
+    state.settings().training.folder.filter(|f| !f.trim().is_empty())
+}
+
+/// The crops waiting for a look, for the window.
+pub fn pending(state: &AppState, limit: usize) -> Result<PendingCrops, String> {
+    let folder = folder_any(state).ok_or("Choose the teaching folder first.")?;
+    Ok(pending_in(Path::new(&folder), limit))
+}
+
+/// Accept (`text` = what you typed, or `None` for the app's own) or delete one crop waiting for a look.
+pub fn resolve(state: &AppState, image: &str, accept: bool, text: Option<&str>) -> Result<(), String> {
+    let folder = folder_any(state).ok_or("Choose the teaching folder first.")?;
+    resolve_in(Path::new(&folder), image, accept, text)
 }
 
 // ------------------------------------------------------------------------------------------ labels.csv
@@ -579,8 +805,9 @@ mod tests {
     fn a_box_you_drew_is_labelled_marked() {
         let r = reading("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom");
         assert_eq!(by_corner("1998-07-15", &r, &engine(), 0.0, false), Some(("7 15 '98".into(), "marked")));
-        // ...but a different date than you confirmed still needs a look
-        assert_eq!(by_corner("1998-07-16", &r, &engine(), 0.0, false), Some(("? 7 16 '98".into(), "check")));
+        // ...and when you drew it and confirmed a different date, the picture is still the stamp: your date is right, in the
+        // layout the stamp prints (the reader's own text has the shape of a stamp)
+        assert_eq!(by_corner("1998-07-16", &r, &engine(), 0.0, false), Some(("7 16 '98".into(), "marked")));
     }
 
     #[test]
@@ -613,8 +840,9 @@ mod tests {
         assert_eq!(by_corner("1998-07-15", &r, &engine(), 1800.0, true), Some(("7 15 '98".into(), "enhanced")));
         // The same reading, normally read, in a box you drew: how=marked.
         assert_eq!(by_corner("1998-07-15", &r, &engine(), 1800.0, false), Some(("7 15 '98".into(), "marked")));
-        // You confirmed a different date than the brightened copy read: the existing "check" path (a ?).
-        assert_eq!(by_corner("1998-07-16", &r, &engine(), 1800.0, true), Some(("? 7 16 '98".into(), "check")));
+        // You confirmed a different date than the brightened copy read: a reading from a brightened copy is not trusted for
+        // the layout, so it waits for a look (and it is still a box you drew)
+        assert_eq!(by_corner("1998-07-16", &r, &engine(), 1800.0, true), Some(("? 7 16 '98".into(), "marked")));
     }
 
     #[test]
@@ -686,6 +914,142 @@ mod tests {
         assert_eq!(a.found, Some(Rect::new(12, 22, 60, 10)));
         assert_eq!(a.turn, 0);
         assert!(read_marks(&dir.join("nowhere")).is_empty(), "no file means no boxes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_box_you_drew_is_trusted_with_your_date_only_when_the_reading_has_the_shape_of_a_stamp() {
+        let drawn = |text: &str, order: &str| reading(text, Some("1998-07-15"), Some(order), "custom");
+        // the shape fits: three groups, the year's apostrophe last for month-day-year
+        assert_eq!(label("1998-07-16", &drawn("7 15 '98", "MDY"), &engine(), 0.0, false, true), Some(("7 16 '98".into(), "marked")));
+        // year first, and the zero-padding of this stamp is kept
+        assert_eq!(label("1998-07-16", &drawn("'98 07 15", "YMD"), &engine(), 0.0, false, true), Some(("'98 07 16".into(), "marked")));
+        // the order says the year is first but the text has it last: the layout is only a guess, so it waits
+        assert_eq!(label("1998-07-16", &drawn("7 15 '98", "YMD"), &engine(), 0.0, false, true), Some(("? '98 7 16".into(), "marked")));
+        // no apostrophe, or not three groups: the same
+        assert_eq!(label("1998-07-16", &drawn("7 15 98", "MDY"), &engine(), 0.0, false, true), Some(("? 7 16 '98".into(), "marked")));
+        assert_eq!(label("1998-07-16", &drawn("", "MDY"), &engine(), 0.0, false, true), Some(("? 7 16 '98".into(), "marked")));
+        // a box the app found itself is never trusted that way
+        assert_eq!(label("1998-07-16", &drawn("7 15 '98", "MDY"), &engine(), 0.0, false, false), Some(("? 7 16 '98".into(), "check")));
+        assert!(year_position_ok("'98 7 15", "YMD") && year_position_ok("15 7 '98", "DMY") && !year_position_ok("15 7 '98", "YMD"));
+    }
+
+    #[test]
+    fn a_typed_label_is_tidied_and_only_three_groups_of_digits_are_taken() {
+        assert_eq!(tidy_label("7 16'98"), "7 16 '98");
+        assert_eq!(tidy_label("  7   16 \u{2019}98 "), "7 16 '98");
+        assert_eq!(tidy_label("'98 7 16"), "'98 7 16");
+        assert!(usable(&tidy_label("7 16'98")));
+        assert!(!usable(&tidy_label("hello")) && !usable(&tidy_label("7 16")) && !usable(&tidy_label("")));
+    }
+
+    #[test]
+    fn only_the_apps_own_crops_can_be_named() {
+        assert_eq!(safe_crop("crops/a_1.png").as_deref(), Some("crops/a_1.png"));
+        assert_eq!(safe_crop("crops\\a_1.png").as_deref(), Some("crops/a_1.png"));
+        for bad in ["", "a.png", "../labels.csv", "crops/../labels.csv", "crops/sub/a.png", "crops/", "C:/x/crops/a.png", "crops/c:evil.png"] {
+            assert!(safe_crop(bad).is_none(), "{bad}");
+        }
+    }
+
+    fn waiting(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("emberstamp-waiting-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("crops")).unwrap();
+        for n in ["a", "b", "c", "d"] {
+            RgbImage::from_pixel(60, 12, image::Rgb([200, 100, 40])).save(dir.join("crops").join(format!("{n}.png"))).unwrap();
+        }
+        let csv = "image,text,photo,date,how\n\
+crops/a.png,? 7 16 '98,C:\\scans\\a.jpg,1998-07-16,check\n\
+crops/b.png,? 7 17 '98,C:\\scans\\b.jpg,1998-07-17,loose\n\
+crops/c.png,7 18 '98,C:\\scans\\c.jpg,1998-07-18,read\n\
+old.png,? 1 2 '03,,,\n\
+crops/d.png,? 7 19 '98,C:\\scans\\d.jpg,1998-07-19,marked\n";
+        std::fs::write(dir.join(CSV), csv).unwrap();
+        let bx = |photo: &str, how: &str| boxes::BoxRow {
+            photo: photo.to_string(),
+            width: 1800,
+            height: 1200,
+            rect: Rect::new(10, 10, 60, 12),
+            rotation: 0,
+            how: how.to_string(),
+            date: "1998-07-16".to_string(),
+        };
+        boxes::upsert(&dir, "C:\\scans\\a.jpg", Some(bx("C:\\scans\\a.jpg", "check"))).unwrap();
+        boxes::upsert(&dir, "C:\\scans\\b.jpg", Some(bx("C:\\scans\\b.jpg", "loose"))).unwrap();
+        boxes::upsert(&dir, "C:\\scans\\d.jpg", Some(bx("C:\\scans\\d.jpg", "marked"))).unwrap();
+        dir
+    }
+
+    #[test]
+    fn crops_waiting_for_a_look_are_listed_and_what_you_accept_goes_into_training() {
+        let dir = waiting("accept");
+        let list = pending_in(&dir, 10);
+        // a, b and d wait; c is already fine and old.png is not one of the app's crops
+        assert_eq!(list.total, 3);
+        assert_eq!(list.items.iter().map(|p| p.image.as_str()).collect::<Vec<_>>(), vec!["crops/a.png", "crops/b.png", "crops/d.png"]);
+        assert_eq!(list.items[0].text, "7 16 '98");
+        assert_eq!(list.items[0].name, "a.jpg");
+        assert!(list.items[0].data_url.starts_with("data:image/png;base64,"));
+        assert!(!list.items[0].why.is_empty());
+        let few = pending_in(&dir, 2);
+        assert_eq!((few.total, few.items.len()), (3, 2));
+
+        // not accepted: a label that is not a date, a name outside the crops folder, a crop that is not waiting
+        assert!(resolve_in(&dir, "crops/a.png", true, Some("hello")).is_err());
+        assert!(resolve_in(&dir, "../labels.csv", false, None).is_err());
+        assert!(resolve_in(&dir, "old.png", true, None).is_err());
+        assert!(resolve_in(&dir, "crops/c.png", true, None).is_err());
+        assert_eq!(pending_in(&dir, 10).total, 3, "nothing changed");
+
+        resolve_in(&dir, "crops/a.png", true, Some("7 16'98")).unwrap(); // edited, tidied
+        resolve_in(&dir, "crops/b.png", true, None).unwrap(); // as the app wrote it
+        resolve_in(&dir, "crops/d.png", true, None).unwrap();
+        assert_eq!(pending_in(&dir, 10).total, 0);
+
+        let rows = ember_core::learn::data::read_rows(&dir).unwrap();
+        let get = |n: &str| rows.iter().find(|r| r.image.ends_with(n)).unwrap();
+        assert_eq!((get("a.png").text.as_str(), get("a.png").how.as_str()), ("7 16 '98", "checked"));
+        assert_eq!((get("b.png").text.as_str(), get("b.png").how.as_str()), ("7 17 '98", "checked"));
+        assert_eq!((get("d.png").text.as_str(), get("d.png").how.as_str()), ("7 19 '98", "marked"), "a box you drew keeps its weight");
+        // the trainer would now use them: no leading ?, and 'checked' is not left out the way 'loose' is
+        assert_eq!(ember_core::learn::data::weight_for("checked"), Some(1.0));
+        assert_eq!(ember_core::learn::data::weight_for("loose"), None);
+        assert!(rows.iter().all(|r| !r.text.starts_with('?') || r.image.ends_with("old.png")));
+        assert_eq!(info_unsure(&dir), 1, "only the older hand-made row is still marked");
+
+        // the finder's boxes: the ones you looked at are now trusted; the one you drew is as it was
+        let bs = boxes::read(&dir).unwrap();
+        let how = |n: &str| bs.iter().find(|b| b.photo.ends_with(n)).unwrap().how.clone();
+        assert_eq!((how("a.jpg"), how("b.jpg"), how("d.jpg")), ("read".to_string(), "read".to_string(), "marked".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the Settings page's number would be for this folder.
+    fn info_unsure(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join(CSV)).map(|t| t.lines().filter(|l| l.split(',').nth(1).map_or(false, |x| x.starts_with('?'))).count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn deleting_a_crop_removes_its_row_its_picture_and_a_box_the_app_was_unsure_about() {
+        let dir = waiting("delete");
+        resolve_in(&dir, "crops/a.png", false, None).unwrap(); // wrong spot; its box was unsure
+        resolve_in(&dir, "crops/d.png", false, None).unwrap(); // the crop was off, but the box you drew stays
+        assert!(!dir.join("crops").join("a.png").exists() && !dir.join("crops").join("d.png").exists());
+        assert!(dir.join("crops").join("b.png").exists() && dir.join("crops").join("c.png").exists(), "others untouched");
+        let left: Vec<String> = pending_in(&dir, 10).items.into_iter().map(|p| p.image).collect();
+        assert_eq!(left, vec!["crops/b.png".to_string()]);
+        let rows = ember_core::learn::data::read_rows(&dir).unwrap();
+        assert!(rows.iter().all(|r| !r.image.ends_with("a.png") && !r.image.ends_with("d.png")));
+        assert!(rows.iter().any(|r| r.image.ends_with("c.png")) && rows.iter().any(|r| r.image.ends_with("old.png")));
+        let bs = boxes::read(&dir).unwrap();
+        assert!(bs.iter().all(|b| !b.photo.ends_with("a.jpg")), "the unsure box is gone");
+        assert!(bs.iter().any(|b| b.photo.ends_with("d.jpg") && b.how == "marked"), "the box you drew stays");
+        // a picture that is already gone does not stop a row being deleted
+        std::fs::remove_file(dir.join("crops").join("b.png")).unwrap();
+        assert_eq!(pending_in(&dir, 10).items[0].data_url, "");
+        resolve_in(&dir, "crops/b.png", false, None).unwrap();
+        assert_eq!(pending_in(&dir, 10).total, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
