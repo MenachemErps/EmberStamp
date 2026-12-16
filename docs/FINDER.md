@@ -15,19 +15,29 @@ meant to be boring and safe:
    also saves *where on the photo the stamp is* to `boxes.csv` next to `labels.csv`. For photos that are open and were
    confirmed earlier, press **Save all confirmed now**. Photos confirmed before this existed, and no longer open, have no
    box: open that folder again and confirm them (or press the button) to give them one.
-2. Only boxes that were *marked* (by you with **M**, or located by the finder) or *found by the app and read to the date you
-   confirmed* are used. A photo whose date you typed over the app's reading is left out (its box may be the wrong place),
-   and so are boxes the app thought loose. Boxes you draw yourself are the most reliable teachers.
+2. Which boxes are used:
+   * **A box you drew** (Review, **M**) is always used, even when the reader then got the date wrong and you had to type it.
+     That is the best lesson there is: it is exactly where the app failed. It also counts when the app found nothing at all.
+     (Review records every box you draw in `marks.jsonl`; that file is how a box you drew is told from one the finder found.)
+   * **A stamp the app found on its own** is used only when it read the date you confirmed. If you typed a different date, its
+     box may be the wrong place, so it is left out.
+   * Boxes the app thought loose are left out.
 3. A run needs at least 60 photos to practise on and 20 to test with (about 100 photos in all). With fewer test photos one
    photo is worth 5-10 points of score, so a real improvement cannot be told from luck.
 4. Press **Teach the finder**. The program runs `tools/finder/teach_finder.py` with the Python on the PC (it needs
    Python 3 and `pip install ultralytics huggingface_hub onnx onnxslim`; the first run downloads Will Pike's weights).
    There is a progress bar and a Stop button; no folder can be read and no reader taught while it runs. Your photos are
    only read.
-5. The script fine-tunes the finder you have now - **yours if you have one, otherwise Will Pike's** - and tests the old
-   and the new on photos neither trained on (the same one-in-five split by file name that the reader uses). The new
-   finder is only written, and only switched on, when its mAP@0.5 is at least 0.01 higher, it finds no fewer stamps
-   (within 0.01) and its boxes are no less often right (within 0.03). Otherwise nothing changes.
+5. The script fine-tunes the finder you have now - **yours if you have one, otherwise Will Pike's**. Your photos are split by a
+   fixed formula on the file name into three groups: **test** (one in five, the same photos the reader keeps aside),
+   **tune** (about one in seven of the rest) and **train**. The tune photos are only used to pick the best round and to stop
+   early; the test photos are only used for the final before/after score, so the choice of round cannot flatter that score.
+   The new finder is only written, and only switched on, when, on the test photos:
+   * its mAP@0.5 is at least 0.01 higher, and
+   * at the app's own settings (confidence 0.30 or more, at most 3 boxes, a box counts when it overlaps yours by half) it
+     finds no fewer of your stamps (within 0.01 of the share) and puts no more boxes where there is no stamp (within 0.10
+     boxes per photo).
+   Otherwise nothing changes.
 6. It is exported the way the build exports Will Pike's finder (opset 12, classic output) and the program loads it and
    runs it on a blank picture before keeping it. If that fails it is thrown away. While one of yours is in use it is
    asked first on every photo; if it fails on one, the built-in finder reads that photo. The built-in finder is not even
@@ -36,15 +46,19 @@ meant to be boring and safe:
 A finder loaded from a bare `.onnx` file has no weights to carry on from, so the next run starts again from Will Pike's.
 **Start again from Will Pike's finder** does the same on purpose.
 
+A run takes long enough that you will want to review photos meanwhile. You can leave Settings and come back: the card asks
+the app where the run is, and shows how it ended if it finished while you were away, until you press Close. If the graphics
+card runs out of memory, the script tries again with fewer photos at a time.
+
 ## What this cannot tell you
 
-* The best round is chosen on the same test photos the final comparison uses, so a small gain can still be luck. It is a
-  guard against making things worse, not proof of a real gain.
+* With about 20 test photos one photo is 5 points of the "stamps found" share, so a small gain can still be luck. The gate
+  is a guard against making things worse, not proof of a real gain; trust it more as the number of test photos grows.
 * The training photos all *have* a stamp. A finder taught only on those is never shown a print without one, so it may box
   things on prints that have none. The effect is mild (such a photo then reads "check" instead of "no stamp"), but the
   test cannot measure it.
-* A box marked `marked` may have been located by the finder rather than drawn by you, so a finder taught from such boxes
-  partly learns from its own answers.
+* A stamp the app found on its own and read right is a case the finder already handles. Boxes like that teach it to
+  place its boxes the way the reader likes them, but little else; most of what it learns comes from boxes you drew.
 * Nothing here has been run on real scans yet.
 
 ## Making yours the built-in default
