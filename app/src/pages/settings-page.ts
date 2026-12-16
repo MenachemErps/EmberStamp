@@ -1,6 +1,7 @@
 import { LitElement, css, html, nothing } from "lit";
 import "../components/teach-card";
 import "../components/finder-card";
+import "../components/crop-check";
 import { api, errorText } from "../services/api";
 import type {
   AiMode, AiProvider, AiSettings, Appearance, DateOrder, EngineOptions, LogInfo, LogLevel, MarksInfo, Settings,
@@ -238,7 +239,7 @@ export class SettingsPage extends LitElement {
       <div class="opt">
         <div class="text">
           <div class="body-large">Save stamp crops when I confirm a date</div>
-          <div class="body-medium muted">Off by default. Runs in the background; your scans are only read. A crop where the reader read a different date than the one you confirmed gets a <b>?</b>, so training leaves it out until you look (it may be cut from the wrong spot).</div>
+          <div class="body-medium muted">Off by default. Runs in the background; your scans are only read. A crop the app cannot be sure about (for example you typed a different date than the reader read, and did not draw the box) is held back until you look at it here: you see the picture, fix the text if needed, and press <b>Looks right</b>.</div>
         </div>
         <md-switch ?selected=${t.enabled} @change=${(ev: Event) => void this.switchTraining(ev)}></md-switch>
       </div>
@@ -260,7 +261,10 @@ export class SettingsPage extends LitElement {
       </div>
       ${this.trainingNote ? html`<div class="body-medium" style="padding-top:8px">${this.trainingNote}</div>` : nothing}
       ${info && info.folder
-        ? html`<div class="body-medium muted" style="padding-top:8px">labels.csv has ${info.rows} stamp${info.rows === 1 ? "" : "s"}${info.unsure ? `, ${info.unsure} marked ? to look at` : ""}.</div>`
+        ? html`<div class="body-medium muted" style="padding-top:8px">labels.csv has ${info.rows} stamp${info.rows === 1 ? "" : "s"}${info.unsure ? `, ${info.unsure} need a quick look before they are used to teach` : ""}.</div>`
+        : nothing}
+      ${info && info.folder && info.unsure > 0
+        ? html`<crop-check .count=${info.unsure} @changed=${() => void this.refreshTraining()}></crop-check>`
         : nothing}
     </div>`;
   }
