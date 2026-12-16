@@ -4,6 +4,7 @@ pub mod decide;
 pub mod finder_teach;
 pub mod logger;
 pub mod marks;
+pub mod migrate;
 pub mod preview;
 pub mod saved_work;
 pub mod scanner;
