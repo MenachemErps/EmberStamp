@@ -8,10 +8,14 @@
 //! `rotation_save` can force either way for both formats. Turning a JPEG's picture re-saves it at
 //! quality 95, which loses a little.
 //!
+//! A photo you did NOT turn keeps the Orientation tag it already had (a scan from a phone or some scanners carries
+//! one, and a copy that lost it would show the photo a different way up); a photo whose picture was turned drops it,
+//! or the turn would be applied twice.
+//!
 //! Files are written under a temporary name (`<name>.emberstamp-tmp`) and renamed, so a crash never
 //! leaves half a file; the temporary file is removed whatever happens.
 
-use crate::exif::{orientation_for, write_for_extension, ExifDate};
+use crate::exif::{orientation_for, read_orientation, write_for_extension, ExifDate};
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -239,9 +243,12 @@ pub fn export_one_to(src: &Path, target: &Path, date: NaiveDate, seq: u32, rotat
 
     // The date (and the turn as a tag when the picture was not turned).
     if opts.write_exif {
+        // A photo you did not turn keeps the orientation it had; one you turned gets the new absolute turn as a tag, or
+        // (when its picture was turned) none at all - an old tag would be applied on top of the turn.
+        let kept = if turn { None } else { read_orientation(&bytes).filter(|o| *o != 1) };
         let ed = ExifDate {
             datetime: dt.format("%Y:%m:%d %H:%M:%S").to_string(),
-            orientation: if turn && !turned { Some(orientation_for(rotation)) } else { None },
+            orientation: if turn && !turned { Some(orientation_for(rotation)) } else { kept },
         };
         match write_for_extension(&ext, &data, &ed) {
             Some(Ok(d)) => {
@@ -420,6 +427,43 @@ mod tests {
         assert!(r.error.is_none(), "{:?}", r.error);
         let out = PathBuf::from(r.target.unwrap());
         assert_eq!(image::open(&out).unwrap().to_rgb8().dimensions(), (4, 8), "picture turned");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A scan from a phone carries an orientation tag. A copy of a photo you did not turn keeps it; a copy whose
+    /// picture was turned does not (it would be applied on top of the turn).
+    #[test]
+    fn a_photo_you_did_not_turn_keeps_the_orientation_it_had() {
+        let dir = tmpdir("keep-orient");
+        let src = dir.join("o.jpg");
+        RgbImage::from_pixel(8, 4, Rgb([120, 80, 40])).save_with_format(&src, ImageFormat::Jpeg).unwrap();
+        let tagged = crate::exif::write_jpeg(
+            &fs::read(&src).unwrap(),
+            &crate::exif::ExifDate { datetime: "1990:01:01 12:00:00".into(), orientation: Some(6) },
+        )
+        .unwrap();
+        fs::write(&src, &tagged).unwrap();
+        assert_eq!(read_orientation(&fs::read(&src).unwrap()), Some(6));
+
+        let r = export_one(&src, date(), 0, 0, &out_opts(&dir));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        let out = PathBuf::from(r.target.unwrap());
+        assert_eq!(read_orientation(&fs::read(&out).unwrap()), Some(6), "the tag it had is kept");
+        assert_eq!(crate::exif::read_datetime_original(&fs::read(&out).unwrap()).as_deref(), Some("1998:07:15 12:00:00"));
+
+        // turned in the picture: the old tag must not survive
+        let opts = ExportOptions { rotation_save: RotationSave::Pixels, ..out_opts(&dir.join("px")) };
+        let r = export_one(&src, date(), 0, 90, &opts);
+        assert!(r.error.is_none(), "{:?}", r.error);
+        let out = PathBuf::from(r.target.unwrap());
+        assert_eq!(image::open(&out).unwrap().to_rgb8().dimensions(), (4, 8));
+        assert_eq!(read_orientation(&fs::read(&out).unwrap()), None, "no old tag on top of a turned picture");
+
+        // turned as a tag: the new turn replaces the old tag
+        let r = export_one(&src, date(), 0, 180, &out_opts(&dir.join("tag")));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        let out = PathBuf::from(r.target.unwrap());
+        assert_eq!(read_orientation(&fs::read(&out).unwrap()), Some(3));
         let _ = fs::remove_dir_all(&dir);
     }
 

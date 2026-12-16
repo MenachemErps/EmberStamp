@@ -2,10 +2,12 @@
 //! you switch on "Remember keys on this PC"; otherwise they live in memory for this session.
 
 use ember_core::export::ExportOptions;
+use ember_core::learn::registry;
 use ember_core::EngineOptions;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -178,29 +180,86 @@ impl Default for Settings {
 
 const FILE: &str = "settings.json";
 
+/// "#rrggbb"?
+fn is_hex_colour(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
 impl Settings {
-    pub fn load(dir: &Path) -> Settings {
-        fs::read_to_string(dir.join(FILE))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    /// The settings with anything that makes no sense put right: the first year is not after the last, the AI batch
+    /// is 1-30 photos, an empty model name is the default one, the theme and colour are ones the window knows.
+    /// Nothing is refused - a value that cannot be used is replaced, so the app never ends up in a state a person
+    /// could not have chosen.
+    pub fn sanitized(mut self) -> Settings {
+        if self.engine.min_year > self.engine.max_year {
+            std::mem::swap(&mut self.engine.min_year, &mut self.engine.max_year);
+        }
+        self.ai.batch_size = self.ai.batch_size.clamp(1, 30);
+        let d = AiSettings::default();
+        self.ai.gemini_model = self.ai.gemini_model.trim().to_string();
+        if self.ai.gemini_model.is_empty() {
+            self.ai.gemini_model = d.gemini_model;
+        }
+        self.ai.openrouter_model = self.ai.openrouter_model.trim().to_string();
+        if self.ai.openrouter_model.is_empty() {
+            self.ai.openrouter_model = d.openrouter_model;
+        }
+        if !matches!(self.appearance.theme.as_str(), "system" | "light" | "dark") {
+            self.appearance.theme = "system".into();
+        }
+        if !is_hex_colour(&self.appearance.seed) {
+            self.appearance.seed = Appearance::default().seed;
+        }
+        self
     }
 
+    /// Read the settings. A missing file is a first run and gives the defaults. A file that cannot be understood is NOT
+    /// thrown away: it is renamed to `settings.json.bad-<time>` so it can be looked at (or its keys copied out), and
+    /// the defaults are used. Before, one damaged or out-of-date file silently reset every setting, API keys included.
+    pub fn load(dir: &Path) -> Settings {
+        let path = dir.join(FILE);
+        let Ok(text) = fs::read_to_string(&path) else { return Settings::default() };
+        match serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')) {
+            Ok(s) => s.sanitized(),
+            Err(e) => {
+                let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let bad = dir.join(format!("{FILE}.bad-{stamp}"));
+                let kept = fs::rename(&path, &bad).is_ok();
+                eprintln!(
+                    "settings.json could not be read ({e}); {}",
+                    if kept { format!("it was kept as {}", bad.display()) } else { "it could not be kept aside".to_string() }
+                );
+                Settings::default()
+            }
+        }
+    }
+
+    /// Write the settings. Through a temporary file and a rename, so a crash or a full disk leaves the old file whole
+    /// instead of half a new one.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         let mut on_disk = self.clone();
         if !on_disk.ai.remember_keys {
             on_disk.ai.gemini_key.clear();
             on_disk.ai.openrouter_key.clear();
         }
+        // The remembered stamp spots live in their own file (see state.rs); a copy here would only go stale.
+        on_disk.engine.spots.clear();
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(&on_disk).map_err(|e| e.to_string())?;
-        fs::write(dir.join(FILE), json).map_err(|e| e.to_string())
+        registry::atomic_write(&dir.join(FILE), json.as_bytes())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("ember-settings-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&d).expect("a temp folder");
+        d
+    }
 
     #[test]
     fn settings_from_before_these_options_load_with_them_on() {
@@ -213,5 +272,75 @@ mod tests {
         assert!(!off.neighbors && !off.ai.rotate_with_ai);
         let all: Settings = serde_json::from_str("{}").unwrap();
         assert!(all.neighbors && all.ai.rotate_with_ai);
+    }
+
+    #[test]
+    fn what_is_saved_is_read_back_and_no_temporary_file_is_left() {
+        let dir = temp_dir("roundtrip");
+        let mut s = Settings::default();
+        s.recursive = true;
+        s.ai.max_calls = 42;
+        s.ai.gemini_key = "secret".into();
+        s.save(&dir).unwrap();
+        let back = Settings::load(&dir);
+        assert!(back.recursive && back.ai.max_calls == 42);
+        assert!(back.ai.gemini_key.is_empty(), "keys are not written unless they are remembered");
+        let names: Vec<String> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names, vec!["settings.json".to_string()], "{names:?}");
+        s.ai.remember_keys = true;
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).ai.gemini_key, "secret");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept_aside_not_lost() {
+        let dir = temp_dir("bad");
+        fs::write(dir.join(FILE), "{ this is not json").unwrap();
+        let s = Settings::load(&dir);
+        assert!(s.neighbors, "the defaults are used");
+        assert!(!dir.join(FILE).exists(), "the damaged file is out of the way");
+        let kept: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("settings.json.bad-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fs::read_to_string(dir.join(&kept[0])).unwrap(), "{ this is not json");
+        // no file at all is just a first run: nothing is renamed or created
+        let empty = temp_dir("first");
+        let _ = Settings::load(&empty);
+        assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn values_that_make_no_sense_are_put_right() {
+        let mut s = Settings::default();
+        s.engine.min_year = s.engine.max_year + 1;
+        s.ai.batch_size = 500;
+        s.ai.gemini_model = "   ".into();
+        s.ai.openrouter_model = "  my/model ".into();
+        s.appearance.theme = "purple".into();
+        s.appearance.seed = "red".into();
+        let s = s.sanitized();
+        assert!(s.engine.min_year <= s.engine.max_year);
+        assert_eq!(s.ai.batch_size, 30);
+        assert_eq!(s.ai.gemini_model, AiSettings::default().gemini_model);
+        assert_eq!(s.ai.openrouter_model, "my/model");
+        assert_eq!(s.appearance.theme, "system");
+        assert_eq!(s.appearance.seed, Appearance::default().seed);
+        let low = Settings { ai: AiSettings { batch_size: 0, ..Default::default() }, ..Default::default() }.sanitized();
+        assert_eq!(low.ai.batch_size, 1);
+        let ok = Settings::default().sanitized();
+        assert_eq!(ok.appearance.seed, "#E8590C");
+    }
+
+    #[test]
+    fn only_real_colours_are_taken() {
+        assert!(is_hex_colour("#E8590C") && is_hex_colour("#abcdef"));
+        assert!(!is_hex_colour("E8590C") && !is_hex_colour("#E8590") && !is_hex_colour("#GGGGGG") && !is_hex_colour(""));
     }
 }

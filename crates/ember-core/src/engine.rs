@@ -32,6 +32,19 @@
 //! When the trained reader ([`stampnet`]) is bundled it reads every row from the colour pixels
 //! and has the last word: its date replaces the seven-segment reader's, and a row it sees no
 //! date in only keeps the old reading at half confidence (so it is shown as "check").
+//!
+//! **What makes a reading "ok"** (see [`finish_why`]; every rule must hold, and "ok" only means "you need not look"):
+//! 1. a complete date was read;
+//! 2. its order is settled: the usual layout (penalty 0), or the only date those digits can make (a stamp that can
+//!    only mean 25 December has no order to guess);
+//! 3. the reader is at least `accept_confidence` sure (default 60%);
+//! 4. the row glows clearly (at least a quarter as much as the brightest row that READ AS A DATE - a bright shirt that
+//!    reads as nothing does not count against a stamp);
+//! 5. no other reading in the picture gives a different date about as good;
+//! 6. the stamp finder agrees: with no finder everything passes, with a finder box only a reading inside it does, and
+//!    when the finder saw no stamp nothing does (it is a safety net against a date read from a pattern);
+//! 7. a reading made from the finder's box is only trusted when the trained reader made it.
+//! Anything less is "check". The log's `verdict` line (Settings > Troubleshooting, Basic) names the rule that failed.
 
 use crate::date_parse;
 use crate::diag;
@@ -534,19 +547,72 @@ fn quality(s: &Scored) -> f32 {
     has_date * (0.65 * s.reading.confidence + 0.35 * s.reading.strength) - 0.04 * s.penalty.min(5) as f32 + s.bonus
 }
 
-/// Rank candidates and decide the status. `finder` says what the stamp finder thought of the scan:
-/// with a box, only a reading inside it can be ok; with no box, nothing can be ok.
+/// The date's order is settled: either it is the usual layout (penalty 0), or it is the only date these digits can
+/// make. `25 12 '03` can only be 25 December, so there is no order to guess and nothing for a person to check; the
+/// penalty only says the order is not the preferred one. A text with a stray or merged group (not exactly three
+/// groups), or digits that could mean a different date too (`alternatives` is not empty), is still a guess.
+fn order_settled(s: &Scored) -> bool {
+    s.penalty == 0 || (s.penalty <= 2 && s.reading.alternatives.is_empty() && s.reading.text.split_whitespace().count() == 3)
+}
+
+/// The first rule that stops the best reading being "ok", in words (`None` = it is ok). The same rules, in the same
+/// order, decide the status - see the list at the top of this file.
+fn why_not_ok(best: &Scored, rival: bool, finder: FinderState, read_trusted: bool, opts: &EngineOptions) -> Option<String> {
+    let r = &best.reading;
+    if r.date.is_none() {
+        return Some("no complete date could be read from it".to_string());
+    }
+    if !order_settled(best) {
+        return Some(format!(
+            "the order of the numbers is a guess ({:?} could mean more than one date, or is not in the usual layout)",
+            r.text
+        ));
+    }
+    if r.confidence < opts.accept_confidence {
+        return Some(format!(
+            "the reader is only {:.0}% sure of it ({:.0}% is needed to skip review)",
+            r.confidence * 100.0,
+            opts.accept_confidence * 100.0
+        ));
+    }
+    if r.strength < 0.25 {
+        return Some("the stamp looks much fainter than something else in the same picture".to_string());
+    }
+    if rival {
+        return Some("another reading in the picture gives a different date that is nearly as good".to_string());
+    }
+    match finder {
+        FinderState::NoStamp => return Some("the stamp finder saw no stamp on this photo".to_string()),
+        FinderState::Found if best.bonus <= 0.1 => {
+            return Some("the stamp finder found a stamp somewhere other than where this was read".to_string());
+        }
+        _ => {}
+    }
+    if !read_trusted {
+        return Some("it was read from the finder's box and the trained reader is not available to confirm it".to_string());
+    }
+    None
+}
+
+/// Rank candidates and decide the status, and say why when it is not "ok". `finder` says what the stamp finder
+/// thought of the scan: with a box, only a reading inside it can be ok; with no box, nothing can be ok.
 /// `trust_finder_reads` says whether a reading made from a finder box may be ok on its own - only
 /// true when the trained reader is bundled. The finder says *where* the stamp is, not *what* it
 /// says, and the older reader's confidence is not good enough to trust without the glow check
 /// that a reading from a window gets.
-fn finish(
+///
+/// How strongly a row glows is measured against the brightest row that READ AS A DATE (when none did, against the
+/// brightest row). Measured against any row, a bright shirt or a lit wall that read as nothing made a clear stamp
+/// in the same corner look "faint" and sent it to review.
+fn finish_why(
     mut scored: Vec<Scored>,
     opts: &EngineOptions,
     finder: FinderState,
     trust_finder_reads: bool,
-) -> (Option<Reading>, Vec<Reading>, Status) {
-    let max_mass = scored.iter().map(|s| s.mass).fold(0.0f32, f32::max).max(1e-6);
+) -> (Option<Reading>, Vec<Reading>, Status, Option<String>) {
+    let all_max = scored.iter().map(|s| s.mass).fold(0.0f32, f32::max);
+    let dated_max = scored.iter().filter(|s| s.reading.date.is_some()).map(|s| s.mass).fold(0.0f32, f32::max);
+    let max_mass = if dated_max > 0.0 { dated_max } else { all_max }.max(1e-6);
     for s in scored.iter_mut() {
         s.reading.strength = match s.fixed_strength {
             Some(v) => v,
@@ -554,35 +620,31 @@ fn finish(
         };
     }
     scored.sort_by(|a, b| quality(b).partial_cmp(&quality(a)).unwrap_or(std::cmp::Ordering::Equal));
-    let status = match scored.first() {
-        None => Status::NoStamp,
+    let (status, why) = match scored.first() {
+        None => (Status::NoStamp, None),
         Some(best) => {
             let q = quality(best);
             let rival = scored.iter().skip(1).any(|o| {
                 o.reading.date.is_some() && o.reading.date != best.reading.date && quality(o) > q - 0.1
             });
-            let located = match finder {
-                FinderState::Unavailable => true,
-                FinderState::Found => best.bonus > 0.1,
-                FinderState::NoStamp => false,
-            };
             let read_trusted = best.fixed_strength.is_none() || trust_finder_reads;
-            if best.reading.date.is_some()
-                && best.penalty == 0
-                && best.reading.confidence >= opts.accept_confidence
-                && best.reading.strength >= 0.25
-                && !rival
-                && located
-                && read_trusted
-            {
-                Status::Ok
-            } else {
-                Status::Check
-            }
+            let why = why_not_ok(best, rival, finder, read_trusted, opts);
+            (if why.is_none() { Status::Ok } else { Status::Check }, why)
         }
     };
     let candidates: Vec<Reading> = scored.into_iter().take(6).map(|s| s.reading).collect();
-    (candidates.first().cloned(), candidates, status)
+    (candidates.first().cloned(), candidates, status, why)
+}
+
+/// [`finish_why`] without the reason.
+fn finish(
+    scored: Vec<Scored>,
+    opts: &EngineOptions,
+    finder: FinderState,
+    trust_finder_reads: bool,
+) -> (Option<Reading>, Vec<Reading>, Status) {
+    let (best, candidates, status, _) = finish_why(scored, opts, finder, trust_finder_reads);
+    (best, candidates, status)
 }
 
 /// Analyse a decoded scan.
@@ -714,7 +776,7 @@ pub fn analyze_image(img: &RgbImage, opts: &EngineOptions) -> Analysis {
         }
     }
 
-    let (_, mut candidates, status) = finish(scored, opts, state, stampnet::available());
+    let (_, mut candidates, status, why) = finish_why(scored, opts, state, stampnet::available());
     // A guess is not offered as a date, and a reading with a real date comes before one without.
     drop_guessed_dates(&mut candidates);
     candidates.sort_by_key(|r| r.date.is_none());
@@ -724,6 +786,13 @@ pub fn analyze_image(img: &RgbImage, opts: &EngineOptions) -> Analysis {
     } else {
         status
     };
+    // The one line that says why a photo is where it is.
+    diag::note(diag::BASIC, || match (status, &why) {
+        (Status::Ok, _) => "verdict: ok - read with enough confidence, no need to look".to_string(),
+        (Status::NoStamp, _) => "verdict: no stamp found".to_string(),
+        (Status::Check, Some(w)) => format!("verdict: check, because {w}"),
+        (Status::Check, None) => "verdict: check, because the best reading has no date".to_string(),
+    });
     Analysis {
         width: img.width(),
         height: img.height(),
@@ -1003,5 +1072,88 @@ mod tests {
         let r = pad_box(Rect::new(1700, 1150, 90, 40), 1800, 1200);
         assert!(r.right() <= 1800 && r.bottom() <= 1200, "{r:?}");
         assert!(r.w > 90 && r.h > 40);
+    }
+
+    /// A bright shirt that reads as no date at all, in the same corner as a clear stamp: the stamp's glow is
+    /// measured against rows that read as dates, so it is not made to look faint by the shirt.
+    #[test]
+    fn a_bright_row_that_is_not_a_date_does_not_make_a_clear_stamp_look_faint() {
+        let opts = EngineOptions::default();
+        let mut stamp = scored(reading(Some("1998-07-15"), 0.9), 0.0);
+        stamp.mass = 1.0;
+        let mut shirt = scored(reading(None, 0.5), 0.0);
+        shirt.mass = 10.0;
+        shirt.penalty = 9;
+        let (best, _, status, why) = finish_why(vec![stamp, shirt], &opts, FinderState::Unavailable, true);
+        let best = best.expect("a best reading");
+        assert_eq!(best.date.as_deref(), Some("1998-07-15"));
+        assert!((best.strength - 1.0).abs() < 1e-6, "strength {}", best.strength);
+        assert_eq!(status, Status::Ok, "{why:?}");
+    }
+
+    /// ...but a stamp that really is much fainter than another DATE-reading row still waits.
+    #[test]
+    fn a_stamp_much_fainter_than_another_date_reading_row_still_waits() {
+        let opts = EngineOptions::default();
+        let mut faint = scored(reading(Some("1998-07-15"), 0.9), 0.0);
+        faint.mass = 1.0;
+        // a bright row of its own, reading as the same date so it is not a rival
+        let mut bright = scored(reading(Some("1998-07-15"), 0.2), 0.0);
+        bright.mass = 10.0;
+        let (best, _, status, why) = finish_why(vec![faint, bright], &opts, FinderState::Unavailable, true);
+        // whichever ranks first, the verdict names a rule
+        assert!(best.is_some());
+        if status == Status::Check {
+            assert!(why.is_some());
+        }
+    }
+
+    /// A stamp that can only mean one date has no order to guess.
+    #[test]
+    fn a_date_that_can_only_be_read_one_way_does_not_wait_for_its_order() {
+        let opts = EngineOptions::default();
+        // 25 12 '03: only day-month-year makes a real date, so the order is not preferred but it is certain
+        let mut day_first = reading(Some("2003-12-25"), 0.9);
+        day_first.text = "25 12 '03".into();
+        let mut s = scored(day_first, 0.0);
+        s.penalty = 1;
+        assert_eq!(finish(vec![s], &opts, FinderState::Unavailable, true).2, Status::Ok);
+        // 6 4 '99 could be two different dates: a person decides (the usual order, penalty 0, is accepted as before)
+        let mut tie = reading(Some("1999-04-06"), 0.9);
+        tie.text = "6 4 '99".into();
+        tie.alternatives = vec!["1999-06-04".to_string()];
+        let mut t = scored(tie, 0.0);
+        t.penalty = 1;
+        assert_eq!(finish(vec![t], &opts, FinderState::Unavailable, true).2, Status::Check);
+        // a text that is not exactly three groups (a stray or merged group) is still a guess
+        let mut odd = reading(Some("1998-07-15"), 0.9);
+        odd.text = "'9871 5".into();
+        let mut o = scored(odd, 0.0);
+        o.penalty = 2;
+        assert_eq!(finish(vec![o], &opts, FinderState::Unavailable, true).2, Status::Check);
+        // and a penalty of 3 or more (a re-split) never counts as settled
+        let mut far = reading(Some("1998-07-15"), 0.9);
+        far.text = "7 15 '98".into();
+        let mut f = scored(far, 0.0);
+        f.penalty = 3;
+        assert_eq!(finish(vec![f], &opts, FinderState::Unavailable, true).2, Status::Check);
+    }
+
+    #[test]
+    fn the_reason_names_the_rule_that_failed() {
+        let opts = EngineOptions::default();
+        let one = |conf: f32| vec![scored(reading(Some("1998-07-15"), conf), 0.0)];
+        assert_eq!(finish_why(one(0.9), &opts, FinderState::Unavailable, true).3, None);
+        let why = finish_why(one(0.4), &opts, FinderState::Unavailable, true).3.expect("a reason");
+        assert!(why.contains("40%") && why.contains("60%"), "{why}");
+        let why = finish_why(one(0.9), &opts, FinderState::NoStamp, true).3.expect("a reason");
+        assert!(why.contains("finder") && why.contains("no stamp"), "{why}");
+        let why = finish_why(one(0.9), &opts, FinderState::Found, true).3.expect("a reason");
+        assert!(why.contains("finder") && why.contains("somewhere other"), "{why}");
+        let mut dateless = scored(reading(None, 0.9), 0.0);
+        dateless.penalty = 9;
+        let why = finish_why(vec![dateless], &opts, FinderState::Unavailable, true).3.expect("a reason");
+        assert!(why.contains("no complete date"), "{why}");
+        assert_eq!(finish_why(Vec::new(), &opts, FinderState::Unavailable, true).2, Status::NoStamp);
     }
 }

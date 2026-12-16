@@ -5,6 +5,11 @@
 //!
 //! The picture data itself is copied byte for byte, so nothing is re-compressed.
 //! Other formats are not changed (the file date and name still carry the date).
+//!
+//! **Only these tags are written.** Anything else the old Exif block held (camera make and model, exposure, GPS) is
+//! not carried over: merging two TIFF structures blind is how files get damaged. The one thing that IS carried over
+//! is the Orientation tag of a photo you did not turn (see [`read_orientation`] and `export.rs`), because dropping it
+//! changes how every viewer shows the photo.
 
 use std::fmt;
 
@@ -254,6 +259,44 @@ fn find_tiff(bytes: &[u8]) -> Option<usize> {
     bytes.windows(needle_png.len()).position(|w| w == needle_png).map(|p| p + 4)
 }
 
+/// The Orientation tag (1-8) of the first Exif block in a JPEG or PNG, in either byte order, or `None` when there is
+/// none (or it is not a sensible value). A scan from a phone or some scanners carries one; a viewer applies it, so
+/// a copy that loses it shows the photo a different way up.
+pub fn read_orientation(bytes: &[u8]) -> Option<u16> {
+    let jpeg = bytes
+        .windows(8)
+        .position(|w| &w[..6] == b"Exif\0\0" && (&w[6..8] == b"II" || &w[6..8] == b"MM"))
+        .map(|p| p + 6);
+    let start = match jpeg {
+        Some(p) => p,
+        None => bytes.windows(6).position(|w| &w[..4] == b"eXIf" && (&w[4..6] == b"II" || &w[4..6] == b"MM")).map(|p| p + 4)?,
+    };
+    let t = &bytes[start..];
+    let little = &t[..2] == b"II";
+    let u16at = |o: usize| -> Option<u16> {
+        let b = [*t.get(o)?, *t.get(o + 1)?];
+        Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let u32at = |o: usize| -> Option<u32> {
+        let b = [*t.get(o)?, *t.get(o + 1)?, *t.get(o + 2)?, *t.get(o + 3)?];
+        Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    if u16at(2)? != 42 {
+        return None;
+    }
+    let ifd0 = u32at(4)? as usize;
+    let n = u16at(ifd0)? as usize;
+    for k in 0..n.min(256) {
+        let e = ifd0 + 2 + 12 * k;
+        if u16at(e)? == 0x0112 {
+            // a SHORT with a count of 1: the value is in the first two bytes of the four-byte field, in the file's byte order
+            let v = u16at(e + 8)?;
+            return if (1..=8).contains(&v) { Some(v) } else { None };
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,5 +339,39 @@ mod tests {
     #[test]
     fn crc_matches_known_value() {
         assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    }
+
+    #[test]
+    fn the_orientation_is_read_back_from_jpeg_and_png_and_absent_when_there_is_none() {
+        let jpg = write_jpeg(&sample(ImageFormat::Jpeg), &date()).unwrap();
+        assert_eq!(read_orientation(&jpg), Some(6));
+        let png = write_png(&sample(ImageFormat::Png), &ExifDate { datetime: "1998:07:15 12:00:00".into(), orientation: Some(8) }).unwrap();
+        assert_eq!(read_orientation(&png), Some(8));
+        let none = write_jpeg(&sample(ImageFormat::Jpeg), &ExifDate { datetime: "1998:07:15 12:00:00".into(), orientation: None }).unwrap();
+        assert_eq!(read_orientation(&none), None);
+        assert_eq!(read_orientation(&sample(ImageFormat::Jpeg)), None, "a file with no Exif block");
+        assert_eq!(read_orientation(b""), None);
+    }
+
+    /// Cameras and phones write big-endian (`MM`) Exif as often as little-endian.
+    #[test]
+    fn a_big_endian_orientation_is_read() {
+        // "Exif\0\0", then the TIFF block: "MM", 42, the first IFD at 8, one entry (tag 0x0112, SHORT, count 1, value 8), no next IFD.
+        let b = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x08\0\0\0\0\0\0".to_vec();
+        assert_eq!(read_orientation(&b), Some(8));
+        // The value is the FIRST two bytes of the four-byte field: 6 ("Exif\0\0") + 8 (TIFF header) + 2 (entry count) + 8 (tag, type,
+        // count) = 24. An out-of-range value there is not an orientation. (An earlier version of this test wrote to the last two
+        // bytes of the field, which are padding, so it never changed the value it meant to.)
+        let at = 6 + 8 + 2 + 8;
+        assert_eq!(&b[at..at + 2], &[0u8, 8u8], "this is where the value is");
+        let mut bad = b.clone();
+        bad[at] = 0;
+        bad[at + 1] = 9;
+        assert_eq!(read_orientation(&bad), None);
+        let mut zero = b.clone();
+        zero[at + 1] = 0;
+        assert_eq!(read_orientation(&zero), None, "0 is not an orientation either");
+        // a header that is cut short is just "none"
+        assert_eq!(read_orientation(&b[..14]), None);
     }
 }

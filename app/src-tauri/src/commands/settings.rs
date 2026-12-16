@@ -11,7 +11,10 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(app: AppHandle, state: State<'_, AppState>, mut settings: Settings) -> Result<Settings, String> {
+pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Result<Settings, String> {
+    // Anything that makes no sense (the first year after the last, a batch of 500, an empty model name) is put right
+    // here, so what is saved and what the rest of the app uses is always something a person could have chosen.
+    let mut settings = settings.sanitized();
     // The remembered stamp spots are kept by the app itself (see state.rs). The screen's copy may be
     // older than they are, so whatever it sends back for them is ignored.
     settings.engine.spots.clear();
@@ -100,16 +103,26 @@ pub struct MarksInfo {
     pub dates: usize,
 }
 
+/// Reads marks.jsonl, which grows with every box and date, so it runs off the window's own thread.
 #[tauri::command]
-pub fn marks_info(state: State<'_, AppState>) -> MarksInfo {
-    let (marks, dates) = marks::counts(&state.config_dir);
-    MarksInfo { path: marks::path(&state.config_dir).display().to_string(), marks, dates }
+pub async fn marks_info(app: AppHandle) -> Result<MarksInfo, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let (marks, dates) = marks::counts(&state.config_dir);
+        Ok(MarksInfo { path: marks::path(&state.config_dir).display().to_string(), marks, dates })
+    })
+    .await
 }
 
-/// What is in the training-crops folder (see services/training.rs).
+/// What is in the training-crops folder (see services/training.rs). That folder may be on another PC, so it runs
+/// off the window's own thread.
 #[tauri::command]
-pub fn training_info(state: State<'_, AppState>) -> training::TrainingInfo {
-    training::info(&state)
+pub async fn training_info(app: AppHandle) -> Result<training::TrainingInfo, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        Ok(training::info(&state))
+    })
+    .await
 }
 
 /// Save the crop of every photo confirmed so far.

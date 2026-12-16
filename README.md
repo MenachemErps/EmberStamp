@@ -2,12 +2,13 @@
 
 **Reads the orange date stamp burned into old film prints and gives every scan its real date.**
 
-Point it at a folder of scans. It looks where a camera's date back prints the date, reads the
-seven-segment digits, shows you anything it is unsure about, and saves dated copies your photo
-library will sort correctly. Your originals are never changed unless you ask.
+Point it at a folder of scans. It looks where a camera's date back prints the date, reads it, shows you anything it is unsure about, and saves dated copies that your photo library sorts correctly. Your originals are never changed unless you ask - and then a backup is made first.
 
-A fresh start after *Retrodate*: a new engine in **Rust**, a **Material 3** interface, and only
-well-known methods (see [`docs/ALGORITHM.md`](docs/ALGORITHM.md) for each step and where it comes from).
+It is a Windows desktop program: an engine in **Rust**, a **Material 3** interface (Tauri 2 + Lit), two small trained models - a **reader** that reads the digits and a **finder** that says where the stamp is - and a way to **teach both from your own photos** and share what they learned.
+
+**Contents:** [Get it](#get-it-windows) - [Using it](#using-it) - [How a photo gets its date](#how-a-photo-gets-its-date) - [Why a clear stamp can still need a look](#why-a-clear-stamp-can-still-need-a-look) - [The two trained models and how they were trained](#the-two-trained-models-and-how-they-were-trained) - [Teaching it with your own photos](#teaching-it-with-your-own-photos) - [Lots of labelled photos? Train it properly](#lots-of-labelled-photos-train-it-properly) - [Sending your weights back](#sending-your-weights-back) - [Project layout](#project-layout) - [Build it yourself](#build-it-yourself) - [What is and is not tested](#what-is-and-is-not-tested) - [Where your data lives](#where-your-data-lives) - [Known limits](#known-limits) - [Licence](#licence)
+
+For people and agents who change the code, read [`AGENTS.md`](AGENTS.md) first: it explains how the app is built, why things are done the way they are, and what to keep in mind.
 
 ## Get it (Windows)
 
@@ -18,77 +19,144 @@ Open **Releases** and download the newest:
 | `Emberstamp_0.1.0_x64-setup.exe` | Installer for your user account (no admin). |
 | `Emberstamp-portable.exe` | One file, no install. |
 
-A release is made automatically from every push to `main` - but only after the engine tests have
-passed and the Windows build has succeeded. Windows may warn the first time because the program is not
-code-signed: **More info -> Run anyway**.
+A release is made automatically from every push to `main` - but only after the engine tests have passed and the Windows build has succeeded. Windows may warn the first time because the program is not code-signed: **More info -> Run anyway**.
 
 ## Using it
 
-1. **Scan** - choose the folder, press *Start reading*. Results appear as each scan finishes.
-2. **Review** - everything marked *Check* or *No stamp* is listed first. For each photo you see the
-   scan with the four search windows and the stamp it chose, the stamp **enlarged and upright**, what
-   the reader (and the AI helper, if on) read, and the four corners side by side.
-   * `Enter` confirm - `↑`/`↓` move - start typing digits to enter a date (`1998-07-15`, `7 15 98`, `'98 7 15`)
+1. **Scan** - choose the folder (and whether to include sub-folders), press *Start reading*. Photos are read in parallel and appear as each one finishes. A folder that holds dated copies saved by Emberstamp (it contains a small `.emberstamp-output` file) is skipped when you read a folder above it, so copies are never read again as new photos.
+2. **Review** - everything marked *Check* or *No stamp* is listed first. For each photo you see the scan with the search windows and the stamp it chose, the stamp **enlarged and upright**, what the reader (and the AI helper, if on) read, and the corners side by side.
+   * `Enter` confirm - `Up`/`Down` move - start typing digits to enter a date (`1998-07-15`, `7 15 98`, `'98 7 15`)
    * `Ctrl+B` same date as the photo before - `Del` no date - `R` / `Shift+R` turn the photo
-   * `M` **mark the stamp**: drag a box round it on the photo and it is read from there
-   * click a **corner** to read just that corner - `A` ask the AI helper about this photo
-3. **Save** - pick an output folder. The date is written into the file (EXIF `DateTimeOriginal`, for
-   JPEG and PNG, without re-compressing the picture) and set as the file's date (noon, one second apart
-   per photo so the scan order is kept). Optional: date-first names, a folder per year.
-4. **Settings** - window size, digit size, how sure it must be, date order, year range, the AI helper,
-   light/dark theme and colour.
+   * `M` **mark the stamp**: drag a box round it and it is read from there. A box you draw is also the best lesson you can give the program (see Teaching).
+   * click a **corner** to read just that corner (on a photo whose date you already chose this only tells you what it read - your date is kept) - `A` ask the AI helper
+   * there are also buttons to confirm every photo whose date neighbouring photos back up, to read unsure photos again using their neighbours' dates, and to auto-rotate
+3. **Save** - pick an output folder. The date is written into the file (EXIF `DateTimeOriginal`, for JPEG and PNG, without re-compressing the picture) and set as the file's date (noon, one second apart per photo so the scan order is kept). Optional: date-first names, a folder per year. Two photos with the same name never overwrite each other (the second becomes `name_2.jpg`), and a copy is never written over the photo it is a copy of. *Change the originals* keeps each file's name and puts a backup of the first, true original in a `.emberstamp-backups` folder beside the photos before replacing it.
+   * A turn you gave a photo is saved so it looks right everywhere: a PNG's picture is turned (lossless), a JPEG gets the EXIF orientation tag (lossless). You can force either way.
+4. **Settings** - five sections, with a jump bar at the top: **Reading** (stamp spots, window size, digit size, how sure it must be, date order, year range, the brightened read), **Teaching** (three numbered steps - see below), **AI helper**, **Appearance** (light/dark theme and colour), **Troubleshooting** (the log).
+
+### What the status words mean
+
+| Status | Meaning |
+|---|---|
+| **Read** (ok) | A complete date was read and every safety rule held. You need not look. It does *not* mean "certainly right". |
+| **Check** | Something was read but a person should look. |
+| **No stamp** | Nothing that looks like a stamp. |
+| **Confirmed** | You confirmed or typed the date. Nothing the program does afterwards ever changes it. |
+| **Skipped** | You chose to leave the photo undated. |
+| **Error** | The scan could not be opened. |
 
 ### The AI helper (optional, off by default)
 
-Google **Gemini** or **OpenRouter** (any vision model). It is shown **only the four corner strips**,
-turned upright and contrast-boosted, stacked into one picture - one call per photo, never the whole
-photo. It is asked to answer in JSON and to write `?` for any digit it cannot read; a `?` means no date.
-A date only the AI read waits in Review unless you switch on *Trust AI-only dates*. Keys come from
-Settings or the `GEMINI_API_KEY` / `OPENROUTER_API_KEY` environment variables; they are only saved to
-disk if you switch on *Remember keys on this PC*.
+Google **Gemini** or **OpenRouter** (any vision model). For reading a stamp it is shown only **crops**: the close-up of the stamp the reader found (turned upright, contrast-boosted, enlarged) and, when nothing was found, the corner strips. Several photos go in one request. It is asked to answer in JSON and to write `?` for any digit it cannot read; a `?` means no date. A date only the AI read waits in Review unless you switch on *Trust AI-only dates*. Keys come from Settings or the `GEMINI_API_KEY` / `OPENROUTER_API_KEY` environment variables; they are only saved to disk if you switch on *Remember keys on this PC*.
 
-## How it reads a stamp (short version)
+The one exception: **auto-rotate** can send a small copy of the *whole* photo to the AI to work out which way up it goes. It does that only when you ask for auto-rotate and an API key is set, and there is a setting to stop it (then auto-rotate uses the date stamp alone).
 
-1. Trim the flat scanner-bed border to find the print.
-2. On a 4x6 print the stamp is a short row **along a long edge near a corner, facing outward**. That
-   gives four windows per print, each turned so the text is upright.
-3. Score each pixel for "glowing orange ink" (red minus blue, hue check) and keep only stroke-sized
-   features with a **morphological top-hat**, so red clothes and walls drop out.
-4. Join the LED dashes into digits and the digits into a **row shaped like a date stamp**.
-5. Undo italic slant, cut the row into characters, and match each against **seven-segment templates**
-   (normalised cross-correlation). A short mark at the top is the year's apostrophe.
-6. Parse `'98 7 15`, `7 15 '98`, `15 7 '98` into a real date inside your year range.
-7. Mark it *Read* only if it is a valid date, confident, the strongest row, and no other row gives a
-   different date that is nearly as good. Everything else is *Check*.
+## How a photo gets its date
+
+The order of events for one scan (`crates/ember-core/src/engine.rs` is the authority):
+
+1. **Find the print** - trim the flat scanner-bed border.
+2. **Your remembered spots first** (optional): where your camera prints its date, learned from stamps you marked or confirmed, is read very hard before anywhere else.
+3. **Four search windows** - on a 4x6 print the stamp is a short row along a long edge near a corner, *facing outward*, so there are four windows, each turned so the text is upright.
+4. **First pass** - each pixel is scored for "glowing stamp ink" (red minus blue, a hue check, a morphological top-hat so red clothes and walls drop out), ink is joined into digits and the digits into rows shaped like a date. Every row is read twice: by the older **seven-segment template reader**, and - when the trained reader is bundled, as it is - by the **trained reader**, which has the last word on the row.
+5. **The finder** looks at the whole scan and says where it thinks the stamp is. A reading inside its box gets a bonus; its box is also read as hard as a box you drew. It never hides a reading.
+6. **Second look**, only if nothing confident turned up: each window is read exactly the way a click on that corner reads it; then stamp-sized boxes are slid along each strip. A reading from the second look is never marked *Read* by itself - you confirm it.
+7. **Optional helpers**: the brightened read for faint stamps (off by default; its dates always wait for a check), the **neighbouring photos** (a roll is mostly shot on a few days, so a close neighbour's date is a hint; nothing it does ever confirms a date for you), and the AI helper.
+8. **The verdict** - *Read* or *Check* - by the rules below.
+
+A date whose year is outside your *Years the photos can be from* is not a date at all; the photo then says so ("the reader saw 7 4 '77, but 1977 is outside the years you set") instead of just showing nothing.
+
+## Why a clear stamp can still need a look
+
+A photo is only marked *Read* when **every** one of these holds:
+
+1. a complete date was read;
+2. its **order is settled** - the usual layout, or the only date those digits can make (a stamp that can only mean 25 December has no order to guess; a stamp that could be 6 April or 4 June is a person's call);
+3. the reader is at least as sure as **Sure enough to skip review** (default 60%; Settings > Reading, 30%-95%);
+4. the stamp **glows clearly** - at least a quarter as much as the brightest row that *read as a date* in the same picture (a bright shirt that reads as nothing does not count against it);
+5. no other reading in the picture gives a different date that is nearly as good;
+6. the **finder agrees** - with a finder box only a reading inside it can be *Read*, and when the finder saw no stamp nothing can (a safety net against dates read from patterns); and
+7. a reading made from the finder's box is only trusted when the trained reader made it.
+
+**To see which rule a photo failed:** Settings > Troubleshooting, set Logging to *Basic*, read the folder, then *Copy recent log*. Every photo's block ends with a `verdict:` line, for example `verdict: check, because the reader is only 52% sure of it (60% is needed to skip review)` or `verdict: check, because the stamp finder saw no stamp on this photo`. If most of your clear stamps fail on the same rule, that is the thing to fix: lower the slider (rule 3), teach the reader from your own photos (confidence is the reader's honest probability, and a reader trained only on generated stamps is less sure of real ones), or teach the finder (rule 6).
+
+## The two trained models and how they were trained
+
+### The reader (`crates/ember-core/assets/stampnet.bin`)
+
+A small convolutional network (about 0.4 million parameters) that reads one stamp row **from its colour pixels**, the way a person does. A crop is scaled to 32 pixels high (at most 256 wide); five 3x3 convolutions turn it into 64 columns; two 1-D convolutions add context; a **CTC** head gives, for each column, the probability of *blank*, `0-9`, `'` or *space*. At read time a prefix beam search turns that into the most likely texts. The first one that is a real date wins, and its **confidence** is the probability the reader gives to all texts that mean that same date. Only exact three-group readings that are valid dates count. The weights are bundled into the program and run in pure Rust - nothing to install.
+
+**How it was made** (`tools/stampnet/synth.py`, `tools/stampnet/train.py`): it was first trained **only on generated stamps** - LED dashes, dot matrix and solid seven-segment digits in orange, red, yellow and yellow-green; slanted, faint, burnt out; on stripes, leaves, red stitching and white walls; blurred, grainy, JPEG'd. 8% of samples hold no stamp and 4% an upside-down one, both labelled "nothing", so it learned not to invent dates. Training uses AdamW with a one-cycle learning rate, keeps the best round on held-out generated stamps, folds batch-norm into the weights, and writes three files (`stampnet.bin`, `stampnet_check.bin`, `stampnet.txt`). A Rust test then checks the Rust code gives the same numbers as Python on one sample. The accuracy in `stampnet.txt` is on **generated** stamps, not real scans.
+
+Generated stamps are not real stamps, so the reader was then **fine-tuned on real ones**: hundreds of crops from real scans, each labelled with the date a person confirmed, starting from the weights above (never from scratch). Early runs used a separate PC script (`train_stamps.py`, not part of this repository); **Teaching inside the app does the same job and is the supported way** - and it starts from the reader you have, keeps your photos untouched, tests the result on stamps it never practised on, and only switches if it is clearly better.
+
+### The finder (`models/finder.onnx`, or downloaded by the build)
+
+The default finder is **Will Pike's** YOLO model (Hugging Face: `pike00/yolo-date-stamp-detector`, AGPL-3.0 - see `docs/THIRD-PARTY.md`). It was trained by its author on about 3,000 hand-labelled scans of 1980s-2000s family photos with orange LED stamps; he reports precision 0.959 and recall 0.961 on 663 held-out scans. The build downloads it, exports it to ONNX in the form the in-app runtime (`tract`, pure Rust) can load, and embeds it. It says *where* the stamp is, not *what* it says. It is always the default, and it answers for any photo your own finder fails on. See [`docs/FINDER.md`](docs/FINDER.md).
+
+## Teaching it with your own photos
+
+Settings > Teaching has three steps. Nothing starts without a click, your photos are only ever read, a run that fails or is not clearly better changes nothing, and going back is one click.
+
+1. **Your confirmed stamps** - turn on *Keep a picture of every stamp I confirm* (one click; it uses the program's own folder unless you choose one). From then on, every date you confirm saves a small picture of the stamp and the date you confirmed (`labels.csv` + `crops/`), and **where on the photo the stamp is** (`boxes.csv`). *Add the dates I already confirmed* does the same for photos that are open. Some pictures the program cannot be sure about (for example you typed a different date than the reader read and did not draw the box) are held back and offered for a quick look: you see the picture, fix the text if needed, and press *Looks right* or *Wrong spot*.
+   * **A box you draw yourself (`M`) is the best lesson there is**, even when the reader got the date wrong and you had to type it - it is exactly where the program failed. A stamp the program found on its own only counts when it read the date you confirmed.
+2. **Teach the reader** - *Teach now* (up to 1,200 steps, about 20 minutes at most, the first layers left alone) or *Long run* (up to 6,000 steps, every layer adjusted, up to about two hours). One in five photos, chosen by a fixed formula on the file name, is **never practised on** and only used to test. The new reader switches on only if it reads more of those test stamps right than the one you have without breaking ones it read right; *Undo* is one click, the last eight readers are kept, and a reader that cannot be loaded at start-up is replaced by the built-in one.
+3. **Teach the stamp finder** - needs Python 3 on the PC (`pip install ultralytics huggingface_hub onnx onnxslim`) and about 100 photos with a stamp box (60 to practise on, 20 to test with, and a few to pick the best round). The program runs `teach_finder.py`, which fine-tunes the finder you have (yours if you have one, otherwise Will Pike's), tests old and new on photos neither trained on - **at the program's own settings** (confidence 0.30, at most 3 boxes) - and writes a new finder only if it is clearly better and finds no fewer stamps and puts no more boxes where there is none. If your PC has an **NVIDIA** graphics card and PyTorch with CUDA, training uses it automatically (a plain `pip install` on Windows normally installs the CPU-only PyTorch; check with `python -c "import torch; print(torch.cuda.is_available())"`). The reader's in-app teaching uses the CPU only.
+
+## Lots of labelled photos? Train it properly
+
+If you have hundreds or thousands of scans whose dates you know, you can teach a much better reader than a few dozen confirmations would. There are two ways; **both end in the same files**.
+
+**A. Through the app (recommended).** Read your folder in Emberstamp, make sure *Keep a picture of every stamp I confirm* is on, and confirm each photo (`Enter` when it is right; type the date when it is not; `Ctrl+B` for the same date as the one before - a roll is mostly one or two days). Mark the stamp with `M` whenever the program missed or misread it. Then Teach the reader, and Teach the stamp finder. If someone else has already made a folder of crops, **Add a folder of labelled stamps** lets you train on theirs too: it needs a `labels.csv` whose first column is the picture's path (relative to that folder) and second column the stamp as printed, three groups with the apostrophe before the two-digit year (`7 15 '98`, `15 7 '98` or `'98 7 15`). Rows whose text starts with `?` are left out until checked.
+
+**B. On your own computer, from the command line.**
+
+* *Reader from scratch on generated stamps* (this is how the base reader is made; you rarely need it): `python tools/stampnet/synth.py 1 sheet.png` to look at 24 samples, then `python tools/stampnet/train.py --out crates/ember-core/assets` (needs PyTorch; defaults to 6,000 steps or 80 minutes; refuses to write a reader under 85% on the generated test set).
+* *Finder from your boxes*: `python tools/finder/teach_finder.py "<teaching folder>"` (add `--prepare-only` to just build and check the training set, `--resume` to carry on a stopped run, `--base my_finder.pt` to start from your own weights). It splits your photos by a fixed formula into test (one in five), tune (about one in seven of the rest, only to pick the best round) and train, so the final score is never flattered by the choice of round.
+
+**What makes training data good:** a correct date on every row (a wrong label teaches a wrong reading - fix or delete rows that look wrong); crops cut tight round the stamp row, upright; the *variety* the program will meet (different cameras, colours, film, faint and bright stamps, stamps over busy backgrounds); and **boxes you drew** on the photos the program got wrong. Do not tune on your test photos.
+
+## Sending your weights back
+
+If you trained a reader or finder that does better on your photos, it may do better for everyone. Please share it as a pull request (or an issue with the files attached if you are not comfortable with pull requests).
+
+**Reader** - in Teaching step 2 press *Save weights* on the reader you want. It writes `stampnet.bin`, `stampnet_check.bin`, `stampnet.txt` and `mistakes.txt`. Replace the first **three** in `crates/ember-core/assets/` - they belong together, and the build's parity test fails if `stampnet_check.bin` does not match `stampnet.bin`. In the pull request, say: how many stamps you trained on and tested on, the before/after score on the test stamps (`stampnet.txt` has it), what cameras, film and years they are from, and that you trained *from the bundled reader*. `mistakes.txt` lists what it still gets wrong - attaching it helps.
+
+**Finder** - in Teaching step 3 press *Save finder.onnx* and upload it as `models/finder.onnx`. The build then uses it instead of downloading Will Pike's. His model is AGPL-3.0 and a fine-tuned copy is a derivative of it: read `docs/THIRD-PARTY.md` first and, if in doubt, open an issue instead of committing the file.
+
+**Labelled stamps (no weights)** - you may also share your `labels.csv` and `crops/` folder (zipped, in an issue) so the base reader can be retrained on more variety. Only do this if you are happy to share the pictures: crops are small and mostly show only the date, but the background around it can show part of the photo. **Never send full photos** unless asked and you have the right to.
+
+**What the maintainers check:** the engine tests (including the parity test and the drawn-scan test that requires *no wrong date marked Read*), and the new reader against a set of held-out stamps from several contributors before it replaces the bundled one. A reader that is better on your camera but worse on others will not replace it; it may be added later as an optional choice.
 
 ## Project layout
 
 ```
 crates/ember-core/        the engine (pure Rust, no UI, no network) + its tests
-  src/layout.rs           print edges and the four search windows
-  src/stamp_map.rs        orange-glow score + top-hat
-  src/line_finder.rs      marks -> glyphs -> stamp rows
-  src/sevenseg.rs         deslant, segment, template-match digits
-  src/date_parse.rs       text -> date
-  src/engine.rs           the pipeline and the verdict
-  src/exif.rs, export.rs  writing the date into copies
+  src/engine.rs           the pipeline and the verdict (read its header first)
+  src/layout.rs, stamp_map.rs, line_finder.rs, sevenseg.rs, dots.rs   the older reader: windows, glow score, rows, digits
+  src/stampnet.rs         the trained reader (weights in assets/)
+  src/finder.rs           the stamp finder (ONNX, run with tract)
+  src/date_parse.rs       text -> date, and the order penalty
+  src/constrain.rs, spot.rs, boost.rs, enhance.rs   year range, remembered spots, extra reads, brightened read
+  src/exif.rs, export.rs  writing the date into copies, backups
+  src/learn/              teaching the reader inside the app (data, train, nn, ctc, registry, boxes, ...)
   tests/synthetic_scans.rs  drawn scans in all four orientations
 app/src-tauri/            the desktop backend (Tauri 2)
-  src/commands/           what the UI can call - thin
-  src/services/           scanning jobs, AI helper, previews, settings, decisions
+  src/commands/           what the window can call - thin
+  src/services/           scanning, AI helper, previews, settings, decisions, neighbours, teaching, the log
   src/state.rs            what the app holds while it runs
 app/src/                  the Material 3 frontend (Lit + Material Web)
-  theme/                  M3 colour roles from a seed, type/shape/motion tokens
-  services/               typed bridge to Rust (api.ts) and shared types
-  state/                  one small observable store
-  components/             nav rail, photo stage, stamp panel, chips, snackbars
-  pages/                  Scan, Review, Save, Settings
+  theme/, services/ (api.ts and typed bridges), state/store.ts, components/, pages/
+tools/stampnet/           make the reader (synth.py, train.py)
+tools/finder/             export Will Pike's finder, teach your own (export_finder.py, teach_finder.py)
 tools/make_icon.py        draws the app icon at build time
+docs/                     ALGORITHM.md, FINDER.md, THIRD-PARTY.md
+AGENTS.md                 how to work on this code (read this before changing anything)
 ```
 
 ## Build it yourself
 
-Needs Rust (stable), Node 20+, Python 3 (only for the icon) and, on Windows, the WebView2 runtime.
+Needs Rust (stable), Node 20+, Python 3 (the icon, and the finder tools) and, on Windows, the WebView2 runtime.
 
 ```
 cd app
@@ -98,24 +166,26 @@ npm run tauri dev        # run with live reload
 npm run tauri build      # make the installer
 ```
 
-Engine tests: `cargo test -p ember-core --release`.
+Engine tests: `cargo test -p ember-core --release`. The app crate's own tests: `cargo test -p emberstamp --release` (after `npm run icons` and a build, so the window assets exist). Types of the interface: `npx tsc --noEmit` in `app`.
 
 ## What is and is not tested
 
-* **Covered by automated tests** (run by CI on every PR and push to `main`; check the Actions tab for the latest result): the image primitives (filters against brute force,
-  Otsu, labelling, closing); print trimming and search windows; the stamp score map; reading drawn
-  dashed seven-segment dates upright and slanted; date parsing (all camera orders, stray/merged
-  groups, impossible dates); EXIF writing for JPEG and PNG (read back, image still decodes, re-writing
-  replaces); saving copies without touching the original; and an end-to-end run on drawn scans with
-  distractors in all four orientations, where at least 6 of 8 must be right and **none may be wrong
-  while marked Read**.
-* **Not tested yet:** real scans (there are none in the repository - try a batch and report back),
-  real calls to Gemini or OpenRouter (the reply handling is unit-tested, the requests follow each
-  service's documented format), and how the window looks on your screen.
-* **Known limits:** dot-matrix stamps are read less reliably than LED dashes; a stamp printed over
-  something equally orange and bright can be missed; non-4x6 prints need *Prints are standard 4x6*
-  switched off; TIFF and other formats get the file date and name but no date inside the file.
+* **Run by CI on every pull request and push to `main`:** the engine tests (`cargo test -p ember-core`): image primitives; print trimming and search windows; the stamp score map; reading drawn seven-segment dates upright and slanted; date parsing (all camera orders, stray/merged groups, impossible dates); EXIF writing for JPEG and PNG; saving copies without touching the original; the trained reader's Rust-versus-Python parity check; and an end-to-end run on drawn scans with distractors in all four orientations, where at least 6 of 8 must be right and **none may be wrong while marked Read**. CI also type-checks the interface (`tsc --noEmit`) and builds the Windows program.
+* **The app crate's tests** (the Rust under `app/src-tauri`: scanning, saving, settings, the teaching services, the crops-to-check logic) were **never compiled by CI** until recently, because a release build does not compile test code. CI now runs them as an *informational* step: a failure is posted on the pull request but does not block a release yet.
+* **Not tested yet:** real scans (there are none in the repository - try a batch and report back), real calls to Gemini or OpenRouter (reply handling is unit-tested; requests follow each service's documented format), training the finder end to end on a real PC (the dataset-building and scoring logic is exercised with generated photos; the Ultralytics calls and the ONNX export of a fine-tuned model have not been run), and how the window looks on your screen.
+
+## Where your data lives
+
+In the program's config folder (`%APPDATA%` on Windows; Settings > Troubleshooting shows the log's path next to it): `settings.json` (an unreadable one is kept as `settings.json.bad-<time>`, never silently replaced), `spots.json` (your remembered stamp spots), `marks.jsonl` (every box you drew and every date you confirmed - only *where on which scan*, no pictures; it is how the program tells a box you drew from one the finder found), `learn/` (readers you taught), `finder/` (finders you taught and the script's working files), `teaching/` (the default folder for `labels.csv`, `boxes.csv` and `crops/`), and the log. Beside your photos: `.emberstamp-backups/` (backups made by *change the originals*) and, in an output folder, `.emberstamp-output` (a marker so a later scan of a folder above it skips the copies). Your scans are only ever read, except when you choose *change the originals*.
+
+## Known limits
+
+* Dot-matrix stamps are read less reliably than LED dashes; a stamp printed over something equally orange and bright can be missed.
+* Non-4x6 prints need *Prints are standard 4x6* switched off (then the whole border is searched, slower).
+* TIFF and other formats get the file date and name but no date inside the file.
+* The stamp finder can miss a stamp; when it does, a correctly read stamp still waits for a check (rule 6 above). Teaching the finder from boxes you drew is the fix.
+* Your review work (confirmed dates, turns) lives in memory: reading a folder again starts from scratch. Save dated copies as you go.
 
 ## Licence
 
-MIT. Uses Tauri, the `image` crate, Lit, Material Web and material-color-utilities (all permissive).
+MIT for the program. The stamp finder it downloads is AGPL-3.0 (see `docs/THIRD-PARTY.md`). Uses Tauri, the `image` crate, `tract`, Lit, Material Web and material-color-utilities (all permissive).
