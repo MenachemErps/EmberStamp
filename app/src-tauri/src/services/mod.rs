@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod consensus;
 pub mod decide;
+pub mod finder_teach;
 pub mod logger;
 pub mod marks;
 pub mod preview;

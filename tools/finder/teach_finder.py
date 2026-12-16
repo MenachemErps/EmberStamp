@@ -10,6 +10,9 @@ only writes finder.onnx when the new one is at least as good.
     python teach_finder.py "<teaching folder>"
     python teach_finder.py "<teaching folder>" --prepare-only      # just build and check the training set
     python teach_finder.py "<teaching folder>" --resume            # carry on a run that was stopped
+    python teach_finder.py "<teaching folder>" --base my_finder.pt # start from your own finder instead of Will Pike's
+
+The app runs this same script (Settings > Teach Emberstamp > Stamp finder) and reads its progress lines (--machine).
 
 Needs:  pip install ultralytics huggingface_hub onnx onnxslim
 (PyTorch comes with ultralytics; with an NVIDIA card it uses the GPU by itself.)
@@ -20,7 +23,8 @@ What it reads and writes:
       dataset/            the training set (shrunk copies of your photos + one label file each)
       train/weights/      last.pt is saved after every round, best.pt whenever it improves (so a stop loses little)
       report.txt          old finder vs new finder on the test photos
-      finder.onnx         only when the new finder is at least as good as the old one
+      result.json         the same numbers, for the app
+      finder.onnx         only when the new finder is clearly better than the old one (see BETTER below)
 
 Which photos are kept aside to test with is decided by the photo's file name with the same fixed formula the app
 uses for the reader (one photo in five), so the two never disagree and adding photos never moves one across.
@@ -34,15 +38,33 @@ licence; keeping it for your own use is fine.
 import argparse
 import csv
 import hashlib
+import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 HF_REPO = "pike00/yolo-date-stamp-detector"
 TRUSTED = {"marked", "read", "enhanced"}
 MAX_SIDE = 1280          # photos are shrunk to this long side for training (the finder looks at 640 anyway)
 MIN_TRAIN, MIN_TEST = 40, 10
+# The new finder only replaces the old one when it is clearly better on photos neither trained on:
+BETTER_MAP50 = 0.005     # mAP@0.5 must go up by at least this much ...
+RECALL_SLACK = 0.01      # ... and the share of stamps found may not drop by more than this
+
+MACHINE = False          # --machine: print @@ lines the app reads for its progress bar
+
+
+def say(kind: str, text: str = ""):
+    """A progress line for the app (nothing when run by hand)."""
+    if MACHINE:
+        print(f"@@{kind} {text}".rstrip(), flush=True)
+
+
+def die(message: str):
+    say("ERROR", message)
+    sys.exit(message)
 
 
 # ------------------------------------------------------------------------------------------ same rules as the app
@@ -126,8 +148,8 @@ def build_dataset(folders, out: Path, all_kinds: bool):
             else:
                 chosen.append(r)
     if not found_any:
-        sys.exit("None of those folders has a boxes.csv yet. Confirm photos in Emberstamp with 'Keep a picture of every "
-                 "stamp I confirm' on (or press 'Save all confirmed now'), then run this again.")
+        die("None of those folders has a boxes.csv yet. Confirm photos in Emberstamp with 'Keep a picture of every "
+            "stamp I confirm' on (or press 'Add the dates I already confirmed'), then run this again.")
 
     ds = out / "dataset"
     for sub in ("images/train", "images/val", "labels/train", "labels/val"):
@@ -165,8 +187,12 @@ def build_dataset(folders, out: Path, all_kinds: bool):
         n[side] += 1
         marked += r["how"] == "marked"
         if i % 25 == 0 or i == len(chosen):
-            print(f"  prepared {i} of {len(chosen)} photos", end="\r")
-    print()
+            if MACHINE:
+                say("PREP", f"{i} {len(chosen)}")
+            else:
+                print(f"  prepared {i} of {len(chosen)} photos", end="\r")
+    if not MACHINE:
+        print()
     # remove pictures of photos that are no longer in the set (a date cleared since the last run)
     keep = {out_name(r["photo"]) for r in chosen}
     for side in ("train", "val"):
@@ -189,12 +215,12 @@ def base_weights(arg):
     if arg:
         p = Path(arg)
         if not p.is_file():
-            sys.exit(f"--base {p} is not a file")
+            die(f"--base {p} is not a file")
         return p
     from huggingface_hub import hf_hub_download, list_repo_files
     files = [f for f in list_repo_files(HF_REPO) if f.endswith(".pt")]
     if not files:
-        sys.exit(f"No .pt weights found in {HF_REPO}; pass --base <file.pt>")
+        die(f"No .pt weights found in {HF_REPO}; pass --base <file.pt>")
     files.sort(key=lambda f: (0 if "best" in f.lower() else 1, len(f)))
     print(f"Starting from the finder the app uses: {HF_REPO} / {files[0]}")
     return Path(hf_hub_download(HF_REPO, files[0]))
@@ -206,7 +232,12 @@ def score(weights, data_yaml, imgsz, batch):
     return {"map50": float(m.box.map50), "map": float(m.box.map), "precision": float(m.box.mp), "recall": float(m.box.mr)}
 
 
+def metrics_line(m):
+    return {k: round(float(v), 4) for k, v in m.items()}
+
+
 def main():
+    global MACHINE
     ap = argparse.ArgumentParser(description="Teach the stamp finder from the boxes Emberstamp saved.")
     ap.add_argument("folders", nargs="+", help="teaching folder(s) with boxes.csv")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "finder_run"))
@@ -217,20 +248,31 @@ def main():
     ap.add_argument("--all-kinds", action="store_true", help="also use boxes marked loose or check")
     ap.add_argument("--prepare-only", action="store_true", help="build and check the training set, then stop")
     ap.add_argument("--resume", action="store_true", help="carry on the last run from train/weights/last.pt")
+    ap.add_argument("--machine", action="store_true", help="print @@ progress lines for the app")
     a = ap.parse_args()
+    MACHINE = a.machine
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     folders = [Path(f) for f in a.folders]
     for f in folders:
         if not f.is_dir():
-            sys.exit(f"{f} is not a folder")
+            die(f"{f} is not a folder")
 
-    print("Building the training set ...")
+    # Nothing left over from an earlier run may be mistaken for this run's result.
+    for name in ("finder.onnx", "result.json", "report.txt"):
+        (out / name).unlink(missing_ok=True)
+    if not a.resume and (out / "train").is_dir():
+        shutil.rmtree(out / "train", ignore_errors=True)
+
+    started = time.time()
+    say("STAGE", "prepare|Getting your photos ready")
+    if not MACHINE:
+        print("Building the training set ...")
     data_yaml, n = build_dataset(folders, out, a.all_kinds)
     if n["train"] < MIN_TRAIN or n["val"] < MIN_TEST:
-        sys.exit(f"Not enough yet: at least {MIN_TRAIN} photos to practise on and {MIN_TEST} to test with are needed "
-                 f"(there are {n['train']} and {n['val']}). Confirm more photos and run again.")
+        die(f"Not enough yet: at least {MIN_TRAIN} photos to practise on and {MIN_TEST} to test with are needed "
+            f"(there are {n['train']} and {n['val']}). Confirm more photos and run again.")
     if a.prepare_only:
         print(f"Done. Look through {out / 'dataset'} if you like; run again without --prepare-only to train.")
         return
@@ -238,20 +280,28 @@ def main():
     try:
         from ultralytics import YOLO
     except ImportError:
-        sys.exit("Missing a library: pip install ultralytics huggingface_hub onnx onnxslim")
+        die("Missing a library. In a command prompt run: pip install ultralytics huggingface_hub onnx onnxslim")
 
     base = base_weights(a.base)
-    print("Testing the finder you have now on the test photos ...")
+    say("STAGE", "baseline|Testing the finder you have now")
+    print("Testing the finder you have now on the test photos ...", flush=True)
     before = score(base, data_yaml, a.imgsz, a.batch)
 
+    say("STAGE", "train|Teaching the finder")
     last = out / "train" / "weights" / "last.pt"
     if a.resume and last.is_file():
-        print(f"Carrying on from {last}")
-        YOLO(str(last)).train(resume=True)
+        print(f"Carrying on from {last}", flush=True)
+        model = YOLO(str(last))
+        if MACHINE:
+            model.add_callback("on_fit_epoch_end", epoch_callback)
+        model.train(resume=True)
     else:
         print(f"Teaching for up to {a.epochs} rounds (it stops early when it stops getting better). "
-              f"last.pt is saved after every round, so you can stop with Ctrl+C and use --resume.")
-        YOLO(str(base)).train(
+              f"last.pt is saved after every round, so you can stop with Ctrl+C and use --resume.", flush=True)
+        model = YOLO(str(base))
+        if MACHINE:
+            model.add_callback("on_fit_epoch_end", epoch_callback)
+        model.train(
             data=str(data_yaml), epochs=a.epochs, imgsz=a.imgsz, batch=a.batch, workers=0,
             project=str(out), name="train", exist_ok=True, patience=15, seed=0, deterministic=True,
             lr0=0.001, warmup_epochs=1, close_mosaic=5, mosaic=0.5,
@@ -260,30 +310,57 @@ def main():
         )
     best = out / "train" / "weights" / "best.pt"
     if not best.is_file():
-        sys.exit(f"Training ended without {best}; nothing was changed.")
-    print("Testing the new finder on the same test photos ...")
+        die(f"Training ended without {best}; nothing was changed.")
+    say("STAGE", "final|Testing the new finder")
+    print("Testing the new finder on the same test photos ...", flush=True)
     after = score(best, data_yaml, a.imgsz, a.batch)
 
-    better = after["map50"] >= before["map50"] - 0.005 and after["recall"] >= before["recall"] - 0.01
+    better = after["map50"] >= before["map50"] + BETTER_MAP50 and after["recall"] >= before["recall"] - RECALL_SLACK
+    verdict = ("The new finder is clearly better on the test photos." if better else
+               "The new finder is NOT clearly better on the test photos, so no finder.onnx was written and nothing changes. "
+               "More photos with boxes you drew (M in Review) usually help most.")
     lines = [
         f"Test photos: {n['val']} (never trained on). Practice photos: {n['train']}.",
         "                 before    after",
         *(f"{k:<16} {before[k]:7.3f}  {after[k]:7.3f}" for k in ("map50", "map", "precision", "recall")),
         "",
-        ("The new finder is at least as good: finder.onnx was written." if better else
-         "The new finder is NOT better on the test photos, so no finder.onnx was written. More photos with boxes "
-         "you drew (M in Review) usually help most."),
+        verdict,
+        "(The best round is picked on these same test photos, so treat a small gain with care.)",
     ]
     report = "\n".join(lines) + "\n"
     (out / "report.txt").write_text(report, encoding="utf-8")
-    print(report)
-    if not better:
-        return
-    print("Exporting to ONNX (the format the app runs) ...")
-    exported = Path(YOLO(str(best)).export(format="onnx", imgsz=a.imgsz, dynamic=False, simplify=True))
-    target = out / "finder.onnx"
-    shutil.copyfile(exported, target)
-    print(f"Done: {target}")
+    print(report, flush=True)
+
+    wrote = False
+    if better:
+        say("STAGE", "export|Saving the new finder")
+        print("Exporting to ONNX (the format the app runs) ...", flush=True)
+        exported = Path(YOLO(str(best)).export(format="onnx", imgsz=a.imgsz, dynamic=False, simplify=True))
+        target = out / "finder.onnx"
+        shutil.copyfile(exported, target)
+        wrote = True
+        print(f"Done: {target}", flush=True)
+    (out / "result.json").write_text(json.dumps({
+        "trainPhotos": n["train"], "testPhotos": n["val"],
+        "before": metrics_line(before), "after": metrics_line(after),
+        "better": bool(better), "onnx": wrote, "base": str(base),
+        "minutes": round((time.time() - started) / 60, 1), "message": verdict,
+    }, indent=2), encoding="utf-8")
+
+
+_epoch_started = [None]
+
+
+def epoch_callback(trainer):
+    """Called by ultralytics after every round: tells the app how far along it is."""
+    try:
+        if _epoch_started[0] is None:
+            _epoch_started[0] = time.time()
+        m = getattr(trainer, "metrics", {}) or {}
+        map50 = float(m.get("metrics/mAP50(B)", 0.0) or 0.0)
+        say("EPOCH", f"{int(trainer.epoch) + 1} {int(trainer.epochs)} {map50:.4f}")
+    except Exception:  # progress is a courtesy; it must never stop the training
+        pass
 
 
 if __name__ == "__main__":

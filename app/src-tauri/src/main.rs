@@ -21,6 +21,8 @@ fn main() {
             services::logger::init(dir.clone(), state.settings().log_level);
             // Use the reader the app taught itself last time (the built-in one if there is none, or it cannot be loaded).
             services::teach::apply_active(&dir);
+            // Likewise the stamp finder: yours if you chose one and it loads, otherwise Will Pike's built-in one.
+            services::finder_teach::apply_active(&dir);
             app.manage(state);
             Ok(())
         })
@@ -67,6 +69,13 @@ fn main() {
             commands::teach::teach_add_folder,
             commands::teach::teach_remove_folder,
             commands::teach::teach_reread_unsure,
+            commands::finder::finder_status,
+            commands::finder::finder_start,
+            commands::finder::finder_stop,
+            commands::finder::finder_use,
+            commands::finder::finder_delete,
+            commands::finder::finder_import,
+            commands::finder::finder_export,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Emberstamp");

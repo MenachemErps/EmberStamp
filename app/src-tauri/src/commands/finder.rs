@@ -1,0 +1,46 @@
+//! The functions the window calls for the stamp finder. Thin: the work is in `services/finder_teach.rs`.
+
+use super::blocking;
+use crate::services::finder_teach::{self, Status};
+use tauri::AppHandle;
+
+/// What the finder in use is, what has been taught, and whether a run can start.
+#[tauri::command]
+pub async fn finder_status(app: AppHandle) -> Result<Status, String> {
+    blocking(move || Ok(finder_teach::status(&app))).await
+}
+
+/// Start a run in the background (`from_original` = start again from the built-in finder). Progress comes as events.
+#[tauri::command]
+pub async fn finder_start(app: AppHandle, from_original: Option<bool>) -> Result<(), String> {
+    blocking(move || finder_teach::start(&app, from_original.unwrap_or(false))).await
+}
+
+/// Stop the run; nothing is changed.
+#[tauri::command]
+pub fn finder_stop() {
+    finder_teach::stop();
+}
+
+/// Switch to a saved finder, or (`None`) back to the one built into the program.
+#[tauri::command]
+pub async fn finder_use(app: AppHandle, id: Option<String>) -> Result<(), String> {
+    blocking(move || finder_teach::use_finder(&app, id)).await
+}
+
+#[tauri::command]
+pub async fn finder_delete(app: AppHandle, id: String) -> Result<(), String> {
+    blocking(move || finder_teach::delete_finder(&app, &id)).await
+}
+
+/// Use a finder file you already have; it is tried first and only kept if the program can run it.
+#[tauri::command]
+pub async fn finder_import(app: AppHandle, path: String) -> Result<String, String> {
+    blocking(move || finder_teach::import_file(&app, &path)).await
+}
+
+/// Save a finder as finder.onnx in a folder you choose (for the repository).
+#[tauri::command]
+pub async fn finder_export(app: AppHandle, id: Option<String>, folder: String) -> Result<String, String> {
+    blocking(move || finder_teach::export_finder(&app, id, &folder)).await
+}
