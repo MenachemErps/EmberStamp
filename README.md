@@ -225,4 +225,10 @@ In the program's config folder (`%APPDATA%\io.github.menachemerps.retrodate` on 
 
 ## Licence
 
-MIT for the program. The stamp finder it downloads is AGPL-3.0 (see `docs/THIRD-PARTY.md`). Uses Tauri, the `image` crate, `tract`, Lit, Material Web and material-color-utilities (all permissive).
+RetroDate is free software under the **GNU Affero General Public License, version 3 or any later version (AGPL-3.0-or-later)**; the full text is in `LICENSE`. In short:
+
+* **Using it** costs nothing and asks nothing of you. Your photos and the dated copies you save are yours.
+* **Sharing it, or a changed version of it,** means giving the people you share it with the complete source under the same licence. If you run a changed version as an online service, the people using it must be able to get your changed source.
+* **Models:** the reader you teach inside the app is made by this program's own code, so it can carry the program's licence. A finder you teach is made with the Ultralytics package from Will Pike's AGPL-3.0 model, so it is AGPL-3.0 too (Ultralytics says its licence covers models trained or fine-tuned with it). Teaching one for yourself is fine; if you share it, or a program containing it, share the source with it. A company that wants a closed or internal-only version would need a separate licence from Ultralytics or a different detector.
+
+The details, and the third-party parts (the finder model, and the permissively licensed libraries Tauri, `image`, `tract`, Lit, Material Web and material-color-utilities), are in [`docs/THIRD-PARTY.md`](docs/THIRD-PARTY.md). The repository was MIT-licensed before this; a copy someone already has under MIT stays under MIT. This is general information, not legal advice.
