@@ -5,9 +5,13 @@
 //! was made). Rows whose text is empty or starts with `?` have not been checked and are left out.
 //!
 //! **Which stamps are kept aside to test with** is decided by the photo, not the crop, with a fixed formula
-//! (a hash of the photo's path): one photo in five. It does not depend on how many photos there are, so adding
+//! (a hash of the photo's file name): one photo in five. It does not depend on how many photos there are, so adding
 //! photos never moves a stamp from the training side to the test side. That is what makes "it read 86% before and
 //! 91% now" a fair comparison from one run to the next, and it keeps two crops of the same photo together.
+//!
+//! The file name alone is used (no folders) because the same photo is written as a full path by the app and as a
+//! bare name by the picker. With the folders in the key, one copy of a stamp could land in the practice set and the
+//! other in the test set, and the test would flatter the reader.
 
 use crate::stampnet::{self, ALPHABET};
 use image::imageops::{self, FilterType};
@@ -65,10 +69,16 @@ pub fn fnv1a(s: &str) -> u64 {
     h
 }
 
-/// The text a photo is recognised by: its path, slashes and case unified.
+/// The text a photo is recognised by: its file name (no folders), lower case.
 pub fn photo_key(photo: &str, image: &str) -> String {
     let k = if photo.trim().is_empty() { image } else { photo };
-    k.trim().replace('\\', "/").to_lowercase()
+    let k = k.trim().replace('\\', "/").to_lowercase();
+    let name = k.rsplit('/').next().unwrap_or("");
+    if name.is_empty() {
+        k.clone()
+    } else {
+        name.to_string()
+    }
 }
 
 /// One photo in five is kept aside to test with.
@@ -91,8 +101,8 @@ pub fn weight_for(how: &str) -> Option<f32> {
         return None;
     }
     match h.as_str() {
-        // made by the app from the reader's own reading, which already agreed with the date: teaches little
-        "read" | "enhanced" => Some(0.5),
+        // made from the reader's own reading, which already agreed with the date: teaches little
+        "read" | "enhanced" | "model read it" => Some(0.5),
         // you drew the box and confirmed the date: the most valuable kind
         "marked" => Some(1.5),
         _ => Some(1.0),
@@ -289,11 +299,26 @@ mod tests {
         assert!((300..500).contains(&held), "{held} of 2000");
         // the same key always gives the same answer, and slashes and case do not matter
         assert_eq!(is_held_out(&photo_key("C:\\Scans\\A\\1.JPG", "")), is_held_out(&photo_key("c:/scans/a/1.jpg", "")));
-        assert_eq!(photo_key("", "X\\Y.png"), "x/y.png");
+        assert_eq!(photo_key("", "X\\Y.png"), "y.png");
         // the answer for one photo does not depend on any other
         let a = is_held_out("c:/scans/a/1.jpg");
         let _ = is_held_out("c:/scans/a/2.jpg");
         assert_eq!(a, is_held_out("c:/scans/a/1.jpg"));
+    }
+
+    #[test]
+    fn the_same_photo_written_as_a_full_path_and_as_a_bare_name_is_on_the_same_side() {
+        // the app writes the full path, the picker writes the bare name
+        for i in 0..200 {
+            let name = format!("2002-01-02_SC_Photo_{i}_2002-01-02.png");
+            let full = format!("C:\\Users\\menac\\Pictures\\Dated photos\\{name}");
+            assert_eq!(photo_key(&full, ""), photo_key(&name, ""));
+            assert_eq!(is_held_out(&photo_key(&full, "")), is_held_out(&photo_key(&name, "")), "{name}");
+        }
+        // a photo with no recorded name falls back to the crop's own file name
+        assert_eq!(photo_key("", "C:\\x\\crops\\a_1.png"), "a_1.png");
+        // a name that ends in a slash keeps what it has rather than becoming empty
+        assert_eq!(photo_key("c:/scans/", ""), "c:/scans/");
     }
 
     #[test]
@@ -309,6 +334,7 @@ mod tests {
         assert_eq!(weight_for("marked"), Some(1.5));
         assert_eq!(weight_for("read"), Some(0.5));
         assert_eq!(weight_for("enhanced"), Some(0.5));
+        assert_eq!(weight_for("Model read it"), Some(0.5));
         assert_eq!(weight_for("you drew the box"), Some(1.0));
         assert_eq!(weight_for(""), Some(1.0));
         assert_eq!(weight_for("loose"), None);
