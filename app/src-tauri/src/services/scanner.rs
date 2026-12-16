@@ -15,9 +15,20 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp", "jpe"];
 
-/// A folder holding this file is where Emberstamp saved dated copies: reading a folder (with its sub-folders) skips it, so
+/// A folder holding this file is where RetroDate saved dated copies: reading a folder (with its sub-folders) skips it, so
 /// the copies are not read again as if they were new photos.
-pub const OUTPUT_MARKER: &str = ".emberstamp-output";
+pub const OUTPUT_MARKER: &str = ".retrodate-output";
+
+/// The same marker as the program wrote when it was called Emberstamp. A folder that has it is still skipped.
+const OLD_OUTPUT_MARKER: &str = ".emberstamp-output";
+
+/// Backup folders and temporary files of ours have one of these in their names (`.retrodate-backups`, `x.jpg.retrodate-tmp`),
+/// and so do the ones the program made under its old name. None of them is a photo to read.
+const OUR_NAME_MARKS: [&str; 2] = [".retrodate-", ".emberstamp-"];
+
+fn is_ours(name: &str) -> bool {
+    OUR_NAME_MARKS.iter().any(|m| name.contains(m))
+}
 
 /// Put [`OUTPUT_MARKER`] in `dir` (made if needed). Failing is harmless: the copies would then be found by a scan of a
 /// folder above them, as before.
@@ -25,7 +36,7 @@ pub fn mark_output_folder(dir: &Path) {
     if std::fs::create_dir_all(dir).is_ok() {
         let _ = std::fs::write(
             dir.join(OUTPUT_MARKER),
-            "Dated copies saved by Emberstamp are in this folder, so reading a folder above it skips it.\nDelete this file to read it, or choose this folder itself when reading.\n",
+            "Dated copies saved by RetroDate are in this folder, so reading a folder above it skips it.\nDelete this file to read it, or choose this folder itself when reading.\n",
         );
     }
 }
@@ -42,9 +53,9 @@ pub fn list_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
                 // Backups and the saved dated copies are not photos to read. Only the folder's own NAME counts: a
-                // scan folder that happens to have ".emberstamp-" somewhere in its path is still read.
-                let backups = p.file_name().map(|n| n.to_string_lossy().contains(".emberstamp-")).unwrap_or(false);
-                let saved_copies = p.join(OUTPUT_MARKER).is_file();
+                // scan folder that happens to have ".retrodate-" somewhere in its path is still read.
+                let backups = p.file_name().map(|n| is_ours(&n.to_string_lossy())).unwrap_or(false);
+                let saved_copies = p.join(OUTPUT_MARKER).is_file() || p.join(OLD_OUTPUT_MARKER).is_file();
                 if recursive && !backups && !saved_copies {
                     stack.push(p);
                 }
@@ -58,7 +69,7 @@ pub fn list_images(folder: &Path, recursive: bool) -> Vec<PathBuf> {
                 .map(|x| EXTENSIONS.contains(&x.to_string_lossy().to_ascii_lowercase().as_str()))
                 .unwrap_or(false);
             // A file of ours (a temporary or backup copy), by its own name
-            let ours = p.file_name().map(|n| n.to_string_lossy().contains(".emberstamp-")).unwrap_or(false);
+            let ours = p.file_name().map(|n| is_ours(&n.to_string_lossy())).unwrap_or(false);
             if ok && !ours {
                 out.push(p);
             }
@@ -459,15 +470,27 @@ mod tests {
     }
 
     #[test]
-    fn the_scan_skips_backups_copies_and_our_own_files_but_not_a_folder_with_the_text_in_its_path() {
-        // the scan folder's own name has ".emberstamp-" in it: it used to find nothing at all
-        let root = temp_root(".emberstamp-scan-test");
-        for f in ["a.jpg", "sub/b.PNG", "out/c.jpg", ".emberstamp-backups/d.jpg", "e.jpg.emberstamp-tmp", "notes.txt"] {
+    fn the_scan_skips_backups_copies_and_our_own_files_under_either_name_but_not_a_folder_with_the_text_in_its_path() {
+        // the scan folder's own name has ".retrodate-" in it: it must still be read
+        let root = temp_root(".retrodate-scan-test");
+        for f in [
+            "a.jpg",
+            "sub/b.PNG",
+            "out/c.jpg",
+            "old_out/g.jpg",
+            ".retrodate-backups/d.jpg",
+            ".emberstamp-backups/d2.jpg",
+            "e.jpg.retrodate-tmp",
+            "f.jpg.emberstamp-tmp",
+            "notes.txt",
+        ] {
             let p = root.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, b"x").unwrap();
         }
+        // a folder of saved copies, marked by RetroDate - and one marked under the old name
         mark_output_folder(&root.join("out"));
+        std::fs::write(root.join("old_out").join(OLD_OUTPUT_MARKER), b"x").unwrap();
         assert_eq!(names(&root, &list_images(&root, true)), vec!["a.jpg", "sub/b.PNG"]);
         assert_eq!(names(&root, &list_images(&root, false)), vec!["a.jpg"]);
         // choosing the output folder itself is allowed: only a folder ABOVE it skips it
@@ -478,7 +501,7 @@ mod tests {
     #[test]
     fn the_ai_call_count_never_goes_past_the_limit() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("ember-scan-state-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("retrodate-scan-state-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let state = AppState::load(dir);
         assert!(take_ai_call(&state, 2) && take_ai_call(&state, 2));
