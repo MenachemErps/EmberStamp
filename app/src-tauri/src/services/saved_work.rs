@@ -289,8 +289,14 @@ fn restore_into(state: &AppState) -> Result<Offer, String> {
             if status {
                 match e.status.as_deref() {
                     Some("confirmed") => {
+                        // Where the date came from is only "you typed it" when it is not the date the photo already has. Confirming
+                        // does the same (`set_date`): pressing Enter on the reader's own date leaves its source as the reader.
+                        // Without this, a photo brought back would be left out of "Learn from my confirmed photos", which only
+                        // counts dates the reader read.
+                        if r.date != e.date {
+                            r.source = DateSource::Manual;
+                        }
                         r.date = e.date.clone();
-                        r.source = DateSource::Manual;
                         r.status = ReviewStatus::Confirmed;
                     }
                     Some("skipped") => {
@@ -526,6 +532,43 @@ mod tests {
         assert_eq!((ra.status, ra.date.as_deref(), ra.source), (ReviewStatus::Confirmed, Some("1998-07-15"), DateSource::Manual));
         let rb = st.record(1).unwrap();
         assert_eq!((rb.status, rb.date.clone()), (ReviewStatus::Skipped, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pressing Enter on the date the reader read leaves its source as the reader, and "Learn from my confirmed photos" only counts
+    /// those. A photo brought back must be the same: it was left out before, because every restored date was marked as typed.
+    #[test]
+    fn a_restored_date_the_reader_also_read_keeps_its_source_and_a_different_one_is_yours() {
+        let dir = temp("source");
+        let a = photo(&dir, "a.jpg", b"aaaa");
+        let b = photo(&dir, "b.jpg", b"bbbb");
+        let st = state_with(&dir, &[a.clone(), b.clone()]);
+        for (i, d) in [(0usize, "1998-07-15"), (1, "1999-01-02")] {
+            st.update_record(i, |r| {
+                r.status = ReviewStatus::Confirmed;
+                r.date = Some(d.into());
+            })
+            .unwrap();
+        }
+        // read again: photo a is read as the date you confirmed, photo b is read as something else
+        *st.records.lock().unwrap() = vec![PhotoRecord::new(0, PathBuf::from(&a)), PhotoRecord::new(1, PathBuf::from(&b))];
+        st.update_record(0, |r| {
+            r.date = Some("1998-07-15".into());
+            r.source = DateSource::Stamp;
+            r.status = ReviewStatus::Check;
+        })
+        .unwrap();
+        st.update_record(1, |r| {
+            r.date = Some("1998-07-16".into());
+            r.source = DateSource::Stamp;
+            r.status = ReviewStatus::Check;
+        })
+        .unwrap();
+        restore_into(&st).unwrap();
+        let ra = st.record(0).unwrap();
+        assert_eq!((ra.status, ra.date.as_deref(), ra.source), (ReviewStatus::Confirmed, Some("1998-07-15"), DateSource::Stamp));
+        let rb = st.record(1).unwrap();
+        assert_eq!((rb.status, rb.date.as_deref(), rb.source), (ReviewStatus::Confirmed, Some("1999-01-02"), DateSource::Manual));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
