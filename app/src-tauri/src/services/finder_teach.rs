@@ -1,0 +1,993 @@
+//! Teaching the stamp finder from inside the app.
+//!
+//! The finder is the model that says where on a whole photo the date stamp is. The one built into the program is
+//! Will Pike's, and it is always the default. This lets you teach a copy of it on your own confirmed photos, keeps
+//! what comes out, and switches between it and the built-in one.
+//!
+//! The reader is trained in Rust (`services/teach.rs`); the finder cannot be, because it is a YOLO network and the
+//! program has no machine-learning library. So the work is done by `tools/finder/teach_finder.py` (built into this
+//! program and written next to your settings when a run starts), run with the Python on this PC. This file starts it,
+//! shows its progress, stops it on request, and decides what to do with the result.
+//!
+//! Rules that hold throughout (the same as for the reader):
+//! * nothing starts without a click, and one run at a time (never while a folder is being read or saved);
+//! * your photos and the teaching folders are only ever read;
+//! * a run that fails, is stopped, or is not clearly better changes nothing - the finder in use stays;
+//! * a new finder only replaces the one in use if the script found it clearly better on photos it never trained on,
+//!   and this program can load and run it; the old one is kept, so going back is one click;
+//! * if a saved finder cannot be loaded when the app starts, the built-in one is used and the app carries on;
+//! * the built-in finder is the default, and the one answering whenever your own finder fails on a photo.
+//!
+//! Files, in `<settings folder>/finder/`: `<id>.onnx` (what the program runs), `<id>.pt` (the weights the next run
+//! can carry on from, when there are any), `<id>.json` (how it was made), `active.txt` (which one is in use; empty =
+//! the built-in one), `teach_finder.py` and `run/` (the script and its working files).
+
+use super::{logger, teach};
+use crate::commands::export::EXPORTING;
+use crate::state::AppState;
+use ember_core::finder;
+use ember_core::learn::{boxes, registry};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager};
+
+/// The script, built into the program so it always matches this version.
+const SCRIPT: &str = include_str!("../../../../tools/finder/teach_finder.py");
+
+/// What the built-in finder is called in the window.
+const BUILT_IN: &str = "Will Pike's finder (built into the program)";
+
+/// Saved finders kept besides the one in use.
+const KEEP_FINDERS: usize = 5;
+/// The least photos with a stamp box that a run needs (the same numbers the script checks).
+pub const MIN_TRAIN: usize = 40;
+pub const MIN_HELD: usize = 10;
+/// A finder file bigger than this is not one.
+const MAX_FILE: u64 = 300 * 1024 * 1024;
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// True while a finder run is going.
+pub fn running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
+/// Ask the run to stop (the Python program is ended; nothing is changed).
+pub fn stop() {
+    CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// Clears `RUNNING` when dropped - also if the run panics.
+struct Busy;
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ files
+
+fn root_of(config_dir: &Path) -> PathBuf {
+    config_dir.join("finder")
+}
+
+fn onnx_path(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{id}.onnx"))
+}
+
+fn pt_path(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{id}.pt"))
+}
+
+fn meta_path(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{id}.json"))
+}
+
+fn active_file(root: &Path) -> PathBuf {
+    root.join("active.txt")
+}
+
+/// Ids are made here and nothing else is ever used in a path, whatever the window sends.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Meta {
+    id: String,
+    /// Seconds since 1970.
+    created: u64,
+    /// The finder this one was taught from (empty = Will Pike's).
+    parent: String,
+    photos_trained: usize,
+    photos_held: usize,
+    map50_before: f32,
+    map50_after: f32,
+    recall_before: f32,
+    recall_after: f32,
+    /// Taught from Will Pike's finder again instead of carrying on from the one in use.
+    from_original: bool,
+    note: String,
+}
+
+/// The saved finder in use (`None` = the built-in one).
+fn active(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(active_file(root)).ok()?;
+    let id = text.trim();
+    if valid_id(id) && onnx_path(root, id).is_file() {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn set_active(root: &Path, id: Option<&str>) -> Result<(), String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("could not create {}: {e}", root.display()))?;
+    registry::atomic_write(&active_file(root), id.unwrap_or("").as_bytes())
+}
+
+/// Every saved finder, newest first.
+fn list(root: &Path) -> Vec<Meta> {
+    let mut out: Vec<Meta> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(m) = serde_json::from_str::<Meta>(&text) else { continue };
+            if valid_id(&m.id) && onnx_path(root, &m.id).is_file() {
+                out.push(m);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.created.cmp(&a.created));
+    out
+}
+
+/// Save a finder under a new id. The description is written last, so a half-saved one is never listed.
+fn save(root: &Path, mut meta: Meta, onnx: &[u8], pt: Option<&Path>) -> Result<Meta, String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("could not create {}: {e}", root.display()))?;
+    let created = now_secs();
+    let mut id = format!("finder-{created}");
+    let mut n = 1;
+    while onnx_path(root, &id).exists() || meta_path(root, &id).exists() {
+        n += 1;
+        id = format!("finder-{created}-{n}");
+    }
+    meta.id = id.clone();
+    meta.created = created;
+    registry::atomic_write(&onnx_path(root, &id), onnx)?;
+    if let Some(p) = pt {
+        if let Err(e) = std::fs::copy(p, pt_path(root, &id)) {
+            // not fatal: this finder just cannot be carried on from later
+            logger::write(1, &format!("finder: the weights of {id} could not be kept ({e}); it can be used but not carried on from"));
+        }
+    }
+    let json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    registry::atomic_write(&meta_path(root, &id), json.as_bytes())?;
+    Ok(meta)
+}
+
+fn remove_files(root: &Path, id: &str) {
+    let _ = std::fs::remove_file(onnx_path(root, id));
+    let _ = std::fs::remove_file(pt_path(root, id));
+    let _ = std::fs::remove_file(meta_path(root, id));
+}
+
+/// Keep the newest `keep` finders (and the one in use, always); returns how many were removed.
+fn prune(root: &Path, keep: usize) -> usize {
+    let act = active(root);
+    let mut removed = 0;
+    for (i, m) in list(root).iter().enumerate() {
+        if i >= keep && act.as_deref() != Some(m.id.as_str()) {
+            remove_files(root, &m.id);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+// ------------------------------------------------------------------------------------------ the finder in use
+
+/// Put the finder that was in use before back (or the built-in one).
+fn restore(root: &Path, prev: Option<&str>) {
+    match prev.and_then(|p| std::fs::read(onnx_path(root, p)).ok()) {
+        Some(bytes) => {
+            if finder::install_override(&bytes).is_err() {
+                finder::clear_override();
+            }
+        }
+        None => finder::clear_override(),
+    }
+}
+
+/// Make `id` the finder in use (`None` = the built-in one): loaded and tried first, then remembered, and put back
+/// if remembering fails, so what is on disk and what the engine uses never disagree for long.
+fn activate(root: &Path, id: Option<&str>, prev: Option<&str>) -> Result<(), String> {
+    match id {
+        Some(i) => {
+            if !valid_id(i) {
+                return Err("that is not a saved finder".to_string());
+            }
+            let bytes = std::fs::read(onnx_path(root, i)).map_err(|e| format!("could not read that finder: {e}"))?;
+            finder::install_override(&bytes)?;
+            if let Err(e) = set_active(root, Some(i)) {
+                restore(root, prev);
+                return Err(e);
+            }
+            Ok(())
+        }
+        None => {
+            set_active(root, None)?;
+            finder::clear_override();
+            Ok(())
+        }
+    }
+}
+
+/// At start-up: switch to the saved finder that was in use. If it cannot be loaded, the built-in one is used and the
+/// app starts as normal.
+pub fn apply_active(config_dir: &Path) {
+    let root = root_of(config_dir);
+    let Some(id) = active(&root) else {
+        finder::clear_override();
+        return;
+    };
+    match std::fs::read(onnx_path(&root, &id)).map_err(|e| e.to_string()).and_then(|b| finder::install_override(&b)) {
+        Ok(()) => logger::write(1, &format!("finder: using the finder you taught the app (saved as {id})")),
+        Err(e) => {
+            logger::write(1, &format!("finder: the finder saved as {id} could not be loaded ({e}); using the built-in finder"));
+            let _ = set_active(&root, None);
+            finder::clear_override();
+        }
+    }
+}
+
+/// Switch to a saved finder, or (`None`) back to the one built into the program.
+pub fn use_finder(app: &AppHandle, id: Option<String>) -> Result<(), String> {
+    if running() {
+        return Err("Stop the finder run first.".to_string());
+    }
+    let state = app.state::<AppState>();
+    let root = root_of(&state.config_dir);
+    let prev = active(&root);
+    activate(&root, id.as_deref(), prev.as_deref())?;
+    logger::write(1, &format!("finder: now using {}", id.as_deref().unwrap_or("the built-in finder")));
+    Ok(())
+}
+
+pub fn delete_finder(app: &AppHandle, id: &str) -> Result<(), String> {
+    if running() {
+        return Err("Stop the finder run first.".to_string());
+    }
+    if !valid_id(id) {
+        return Err("that is not a saved finder".to_string());
+    }
+    let state = app.state::<AppState>();
+    let root = root_of(&state.config_dir);
+    if active(&root).as_deref() == Some(id) {
+        return Err("That finder is in use. Switch to another one first.".to_string());
+    }
+    remove_files(&root, id);
+    Ok(())
+}
+
+/// Use a finder file you already have (an `.onnx` from `teach_finder.py`, say). It is tried first and only kept if
+/// this program can run it.
+pub fn import_file(app: &AppHandle, path: &str) -> Result<String, String> {
+    if running() {
+        return Err("Stop the finder run first.".to_string());
+    }
+    let p = PathBuf::from(path.trim());
+    let meta = std::fs::metadata(&p).map_err(|e| format!("could not open {}: {e}", p.display()))?;
+    if !meta.is_file() {
+        return Err("That is not a file.".to_string());
+    }
+    if meta.len() > MAX_FILE {
+        return Err("That file is too big to be a stamp finder.".to_string());
+    }
+    let bytes = std::fs::read(&p).map_err(|e| format!("could not read {}: {e}", p.display()))?;
+    finder::check(&bytes).map_err(|e| format!("That file cannot be used as a stamp finder: {e}"))?;
+    let state = app.state::<AppState>();
+    let root = root_of(&state.config_dir);
+    let prev = active(&root);
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let saved = save(
+        &root,
+        Meta { parent: prev.clone().unwrap_or_default(), note: format!("loaded from the file {name}"), ..Default::default() },
+        &bytes,
+        None,
+    )?;
+    activate(&root, Some(&saved.id), prev.as_deref())?;
+    prune(&root, KEEP_FINDERS);
+    logger::write(1, &format!("finder: loaded {name} and switched to it (saved as {})", saved.id));
+    Ok(saved.id)
+}
+
+/// Write a saved finder to `folder` as `finder.onnx`, the file the build uses when it is committed to the
+/// repository as `models/finder.onnx` - which makes it the built-in finder of every future build.
+pub fn export_finder(app: &AppHandle, id: Option<String>, folder: &str) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let root = root_of(&state.config_dir);
+    let id = match id.or_else(|| active(&root)) {
+        Some(i) if valid_id(&i) => i,
+        Some(_) => return Err("that is not a saved finder".to_string()),
+        None => {
+            return Err("The finder in use is the one built into the program, so there is nothing new to save. Teach it first.".to_string());
+        }
+    };
+    let onnx = std::fs::read(onnx_path(&root, &id)).map_err(|e| format!("could not read that finder: {e}"))?;
+    if folder.trim().is_empty() {
+        return Err("Choose a folder to save the file in.".to_string());
+    }
+    let dir = PathBuf::from(folder.trim());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    registry::atomic_write(&dir.join("finder.onnx"), &onnx)?;
+    logger::write(1, &format!("finder: saved {id} to {}", dir.display()));
+    Ok(format!(
+        "Saved finder.onnx in {}. To make it the built-in finder of every future build, upload it to the repository as models/finder.onnx; the build uses that file instead of downloading Will Pike's.",
+        dir.display()
+    ))
+}
+
+// ------------------------------------------------------------------------------------------ what the window shows
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinderInfo {
+    pub id: String,
+    pub created: u64,
+    pub parent: String,
+    pub photos_trained: usize,
+    pub photos_held: usize,
+    pub map50_before: f32,
+    pub map50_after: f32,
+    pub recall_before: f32,
+    pub recall_after: f32,
+    pub note: String,
+    pub active: bool,
+    /// The next run can carry on from this finder (its weights were kept).
+    pub can_continue: bool,
+}
+
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BoxCounts {
+    pub rows: usize,
+    pub trusted: usize,
+    pub marked: usize,
+    pub train: usize,
+    pub held: usize,
+    pub folders: usize,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    /// The finder built into the program, and what it is called.
+    pub built_in_name: String,
+    pub has_built_in: bool,
+    /// The saved finder in use (`None` = the built-in one).
+    pub active: Option<String>,
+    /// The next run would carry on from the finder in use (rather than start from the built-in one).
+    pub can_continue: bool,
+    pub counts: BoxCounts,
+    /// Why a run cannot start yet (`None` = it can).
+    pub ready: Option<String>,
+    pub running: bool,
+    pub finders: Vec<FinderInfo>,
+}
+
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    /// "check", "prepare", "baseline", "train", "final" or "export".
+    pub stage: String,
+    pub step: usize,
+    pub steps: usize,
+    /// How well the finder finds the test stamps now (mAP at 0.5), and the best so far.
+    pub map50: f32,
+    pub best: f32,
+    pub eta_sec: u32,
+    pub message: String,
+}
+
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Finished {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub error: Option<String>,
+    /// A finder clearly better than the one before was found (and saved).
+    pub improved: bool,
+    /// ...and it is now in use.
+    pub switched: bool,
+    pub reason: String,
+    pub finder_id: Option<String>,
+    /// The finder that was in use before this run (`None` = the built-in one), for Undo.
+    pub previous: Option<String>,
+    pub photos_trained: usize,
+    pub photos_held: usize,
+    pub map50_before: f32,
+    pub map50_after: f32,
+    pub recall_before: f32,
+    pub recall_after: f32,
+    pub minutes: f32,
+}
+
+fn fail(msg: impl Into<String>) -> Finished {
+    let m: String = msg.into();
+    Finished { error: Some(m.clone()), reason: m, ..Default::default() }
+}
+
+fn counts_of(c: &boxes::Counts) -> BoxCounts {
+    BoxCounts { rows: c.rows, trusted: c.trusted, marked: c.marked, train: c.train, held: c.held, folders: c.folders }
+}
+
+/// Why a run cannot start (`None` = it can).
+fn readiness(c: &boxes::Counts) -> Option<String> {
+    if c.folders == 0 {
+        return Some(
+            "No stamp boxes have been saved yet. Turn on \"Keep a picture of every stamp I confirm\" above and confirm some photos - or press \"Add the dates I already confirmed\" - and the app saves where each stamp is.".to_string(),
+        );
+    }
+    if c.train < MIN_TRAIN || c.held < MIN_HELD {
+        return Some(format!(
+            "Not enough yet: at least {MIN_TRAIN} photos to practise on and {MIN_HELD} to test with are needed, and there are {} and {}. Only boxes you drew yourself and boxes where the app read the date you confirmed are used.",
+            c.train, c.held
+        ));
+    }
+    None
+}
+
+pub fn status(app: &AppHandle) -> Status {
+    let state = app.state::<AppState>();
+    let root = root_of(&state.config_dir);
+    let dirs = teach::folders(&state);
+    let c = boxes::count(&dirs);
+    let act = active(&root);
+    let finders: Vec<FinderInfo> = list(&root)
+        .into_iter()
+        .map(|m| {
+            let can_continue = pt_path(&root, &m.id).is_file();
+            let is_active = act.as_deref() == Some(m.id.as_str());
+            FinderInfo {
+                active: is_active,
+                can_continue,
+                id: m.id,
+                created: m.created,
+                parent: m.parent,
+                photos_trained: m.photos_trained,
+                photos_held: m.photos_held,
+                map50_before: m.map50_before,
+                map50_after: m.map50_after,
+                recall_before: m.recall_before,
+                recall_after: m.recall_after,
+                note: m.note,
+            }
+        })
+        .collect();
+    let can_continue = finders.iter().any(|f| f.active && f.can_continue);
+    Status {
+        built_in_name: BUILT_IN.to_string(),
+        has_built_in: finder::bundled_available(),
+        active: act,
+        can_continue,
+        ready: readiness(&c),
+        counts: counts_of(&c),
+        running: running(),
+        finders,
+    }
+}
+
+// ------------------------------------------------------------------------------------------ the run
+
+/// Start a run in the background. Progress arrives as `finder-progress` events, the end as `finder-finished`.
+/// `from_original` starts again from the built-in finder even when one of yours is in use.
+pub fn start(app: &AppHandle, from_original: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("A finder run is already going.".to_string());
+    }
+    // from here on, `busy` clears the flag again however this ends
+    let busy = Busy;
+    if teach::running() {
+        return Err("Wait for the reader teaching run to finish first.".to_string());
+    }
+    if state.scanning.load(Ordering::SeqCst) {
+        return Err("Wait for the folder to finish reading first.".to_string());
+    }
+    if EXPORTING.load(Ordering::SeqCst) {
+        return Err("Wait for the dated copies to finish saving first.".to_string());
+    }
+    let dirs = teach::folders(&state);
+    let counts = boxes::count(&dirs);
+    if let Some(msg) = readiness(&counts) {
+        return Err(msg);
+    }
+    CANCEL.store(false, Ordering::SeqCst);
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&app2, dirs, from_original)));
+        let fin = match res {
+            Ok(f) => f,
+            Err(_) => fail("The finder run stopped unexpectedly. Nothing was changed."),
+        };
+        // free for the next run before the window hears that this one is over
+        drop(busy);
+        let _ = app2.emit("finder-finished", &fin);
+    });
+    Ok(())
+}
+
+/// How to start Python on this PC: the program, and the arguments that go before the script.
+type Interpreter = (String, Vec<String>);
+
+fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no console flashes up for the Python program
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Run `prog args... -c code`; its output when it ended well.
+fn python_says(prog: &str, args: &[String], code: &str) -> Option<String> {
+    let mut cmd = Command::new(prog);
+    cmd.args(args).arg("-c").arg(code).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    hide_window(&mut cmd);
+    let out = cmd.output().ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Python 3 with everything the script needs, or a message saying what is missing and how to get it.
+fn find_python() -> Result<Interpreter, String> {
+    let candidates: [(&str, Vec<String>); 3] =
+        [("python", vec![]), ("py", vec!["-3".to_string()]), ("python3", vec![])];
+    let mut found: Option<Interpreter> = None;
+    for (prog, args) in candidates.iter() {
+        if python_says(prog, args, "import sys; print(sys.version_info[0])").as_deref() == Some("3") {
+            found = Some((prog.to_string(), args.clone()));
+            break;
+        }
+    }
+    let Some(py) = found else {
+        return Err("Python was not found on this PC. Teaching the finder runs a Python program: install Python 3 (from python.org, with \"Add Python to PATH\" ticked), then run  pip install ultralytics huggingface_hub onnx onnxslim  in a command prompt.".to_string());
+    };
+    let libs = "import ultralytics, PIL, huggingface_hub, onnx";
+    if python_says(&py.0, &py.1, libs).is_none() {
+        return Err("Python was found, but the libraries the finder needs are not installed. In a command prompt run:  pip install ultralytics huggingface_hub onnx onnxslim  - then try again.".to_string());
+    }
+    Ok(py)
+}
+
+/// Call `f` with every line of `r` (a bad byte in a line never stops the reading).
+fn for_each_line<R: Read>(r: R, mut f: impl FnMut(&str)) {
+    let mut rd = BufReader::new(r);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        match rd.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                f(text.trim_end_matches(|c| c == '\r' || c == '\n'));
+            }
+        }
+    }
+}
+
+fn num(v: &serde_json::Value, group: &str, key: &str) -> f32 {
+    v.get(group).and_then(|g| g.get(key)).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32
+}
+
+fn count_of(v: &serde_json::Value, key: &str) -> usize {
+    v.get(key).and_then(|x| x.as_u64()).unwrap_or(0) as usize
+}
+
+fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished {
+    let state = app.state::<AppState>();
+    let root = root_of(&state.config_dir);
+    let started = Instant::now();
+    let say = |p: Progress| {
+        let _ = app.emit("finder-progress", &p);
+    };
+    say(Progress { stage: "check".to_string(), message: "Checking Python and the libraries it needs".to_string(), ..Default::default() });
+    let py = match find_python() {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    if CANCEL.load(Ordering::SeqCst) {
+        return Finished { cancelled: true, reason: "Stopped. Nothing was changed.".to_string(), ..Default::default() };
+    }
+    if let Err(e) = std::fs::create_dir_all(&root) {
+        return fail(format!("could not create {}: {e}", root.display()));
+    }
+    let script = root.join("teach_finder.py");
+    if let Err(e) = registry::atomic_write(&script, SCRIPT.as_bytes()) {
+        return fail(e);
+    }
+    let run_dir = root.join("run");
+    if let Err(e) = std::fs::create_dir_all(&run_dir) {
+        return fail(format!("could not create {}: {e}", run_dir.display()));
+    }
+    // nothing left from an earlier run may be mistaken for this run's result
+    for f in ["finder.onnx", "result.json", "report.txt"] {
+        let _ = std::fs::remove_file(run_dir.join(f));
+    }
+    let _ = std::fs::remove_dir_all(run_dir.join("train"));
+
+    let prev = active(&root);
+    let base_pt: Option<PathBuf> = if from_original {
+        None
+    } else {
+        prev.as_deref().map(|id| pt_path(&root, id)).filter(|p| p.is_file())
+    };
+    logger::write(
+        1,
+        &format!(
+            "finder: teaching from {} boxes folder(s); starting from {}",
+            dirs.len(),
+            if base_pt.is_some() { prev.as_deref().unwrap_or("your finder") } else { "the built-in finder" }
+        ),
+    );
+
+    let mut cmd = Command::new(&py.0);
+    cmd.args(&py.1).arg(&script);
+    for d in &dirs {
+        cmd.arg(d);
+    }
+    cmd.arg("--out").arg(&run_dir).arg("--machine");
+    if let Some(p) = &base_pt {
+        cmd.arg("--base").arg(p);
+    }
+    cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUNBUFFERED", "1");
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("could not start Python: {e}")),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let child = Arc::new(Mutex::new(child));
+
+    // the last things Python complained about, for the message if it fails
+    let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tail2 = tail.clone();
+    let err_thread = std::thread::spawn(move || {
+        if let Some(e) = stderr {
+            for_each_line(e, |line| {
+                let line = line.trim();
+                if line.is_empty() {
+                    return;
+                }
+                if let Ok(mut t) = tail2.lock() {
+                    t.push(line.chars().take(300).collect());
+                    if t.len() > 40 {
+                        t.remove(0);
+                    }
+                }
+            });
+        }
+    });
+
+    // Stop button: end the Python program from here, since reading its output may be silent for a long time.
+    let done = Arc::new(AtomicBool::new(false));
+    let (child_w, done_w) = (child.clone(), done.clone());
+    let watcher = std::thread::spawn(move || {
+        while !done_w.load(Ordering::SeqCst) {
+            if CANCEL.load(Ordering::SeqCst) {
+                if let Ok(mut c) = child_w.lock() {
+                    let _ = c.kill();
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+
+    // what Python tells us, line by line
+    let mut stage = "prepare".to_string();
+    let mut best = 0.0f32;
+    let mut first_epoch: Option<Instant> = None;
+    let mut error_line: Option<String> = None;
+    if let Some(out) = stdout {
+        for_each_line(out, |line| {
+            let Some(rest) = line.strip_prefix("@@") else {
+                logger::write(2, &format!("finder: {line}"));
+                return;
+            };
+            let (kind, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            match kind {
+                "STAGE" => {
+                    let (name, msg) = text.split_once('|').unwrap_or((text, ""));
+                    stage = name.to_string();
+                    say(Progress { stage: stage.clone(), message: msg.to_string(), best, ..Default::default() });
+                }
+                "PREP" => {
+                    let nums: Vec<usize> = text.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                    if nums.len() == 2 {
+                        let (done_n, total) = (nums[0], nums[1]);
+                        say(Progress {
+                            stage: "prepare".to_string(),
+                            step: done_n,
+                            steps: total,
+                            message: format!("Getting your photos ready ({done_n} of {total})"),
+                            ..Default::default()
+                        });
+                    }
+                }
+                "EPOCH" => {
+                    let parts: Vec<&str> = text.split_whitespace().collect();
+                    if parts.len() == 3 {
+                        let step: usize = parts[0].parse().unwrap_or(0);
+                        let steps: usize = parts[1].parse().unwrap_or(0);
+                        let map50: f32 = parts[2].parse().unwrap_or(0.0);
+                        best = best.max(map50);
+                        let t0 = *first_epoch.get_or_insert_with(Instant::now);
+                        let eta = if step > 1 && steps >= step {
+                            let per = t0.elapsed().as_secs_f32() / (step - 1) as f32;
+                            (per * (steps - step) as f32) as u32
+                        } else {
+                            0
+                        };
+                        say(Progress {
+                            stage: "train".to_string(),
+                            step,
+                            steps,
+                            map50,
+                            best,
+                            eta_sec: eta,
+                            message: format!("Teaching the finder: round {step} of up to {steps}"),
+                        });
+                    }
+                }
+                "ERROR" => error_line = Some(text.to_string()),
+                _ => {}
+            }
+        });
+    }
+    // Python has closed its output: wait for it to end (looking for Stop while we wait)
+    let code: Option<i32> = loop {
+        let state_now = match child.lock() {
+            Ok(mut c) => c.try_wait(),
+            Err(_) => break None,
+        };
+        match state_now {
+            Ok(Some(st)) => break st.code(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(_) => break None,
+        }
+    };
+    done.store(true, Ordering::SeqCst);
+    let _ = watcher.join();
+    let _ = err_thread.join();
+    let _ = stage;
+
+    if CANCEL.load(Ordering::SeqCst) {
+        logger::write(1, "finder: stopped by you; nothing was changed");
+        return Finished { cancelled: true, reason: "Stopped. Nothing was changed.".to_string(), ..Default::default() };
+    }
+    if code != Some(0) {
+        let tail_text = tail
+            .lock()
+            .map(|t| t.iter().rev().take(4).rev().cloned().collect::<Vec<_>>().join(" | "))
+            .unwrap_or_default();
+        let msg = error_line.filter(|m| !m.trim().is_empty()).unwrap_or(if tail_text.is_empty() {
+            "The finder run ended without saying why. Open the log (Settings > Troubleshooting) for what Python printed.".to_string()
+        } else {
+            format!("The finder run failed: {tail_text}")
+        });
+        logger::write(1, &format!("finder: {msg}"));
+        return fail(msg);
+    }
+
+    let result: serde_json::Value = match std::fs::read_to_string(run_dir.join("result.json"))
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+    {
+        Ok(v) => v,
+        Err(e) => return fail(format!("The run finished but its report could not be read: {e}")),
+    };
+    let mut fin = Finished {
+        ok: true,
+        photos_trained: count_of(&result, "trainPhotos"),
+        photos_held: count_of(&result, "testPhotos"),
+        map50_before: num(&result, "before", "map50"),
+        map50_after: num(&result, "after", "map50"),
+        recall_before: num(&result, "before", "recall"),
+        recall_after: num(&result, "after", "recall"),
+        minutes: started.elapsed().as_secs_f32() / 60.0,
+        previous: prev.clone(),
+        reason: result.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string(),
+        ..Default::default()
+    };
+    let better = result.get("better").and_then(|b| b.as_bool()).unwrap_or(false);
+    let onnx = run_dir.join("finder.onnx");
+    if !better || !onnx.is_file() {
+        logger::write(
+            1,
+            &format!(
+                "finder: not clearly better (mAP50 {:.3} -> {:.3}); your finder is unchanged",
+                fin.map50_before, fin.map50_after
+            ),
+        );
+        return fin;
+    }
+    let bytes = match std::fs::read(&onnx) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("The new finder could not be read: {e}")),
+    };
+    if let Err(e) = finder::check(&bytes) {
+        fin.error = Some(format!("The new finder was taught, but this program cannot run it, so it was not kept: {e}"));
+        return fin;
+    }
+    let best_pt = run_dir.join("train").join("weights").join("best.pt");
+    let meta = Meta {
+        parent: prev.clone().unwrap_or_default(),
+        photos_trained: fin.photos_trained,
+        photos_held: fin.photos_held,
+        map50_before: fin.map50_before,
+        map50_after: fin.map50_after,
+        recall_before: fin.recall_before,
+        recall_after: fin.recall_after,
+        from_original: from_original || base_pt.is_none(),
+        note: String::new(),
+        ..Default::default()
+    };
+    let saved = match save(&root, meta, &bytes, if best_pt.is_file() { Some(best_pt.as_path()) } else { None }) {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+    fin.improved = true;
+    fin.finder_id = Some(saved.id.clone());
+    match activate(&root, Some(&saved.id), prev.as_deref()) {
+        Ok(()) => fin.switched = true,
+        Err(e) => fin.error = Some(format!("The new finder was saved but could not be switched on: {e}")),
+    }
+    let removed = prune(&root, KEEP_FINDERS);
+    logger::write(
+        1,
+        &format!(
+            "finder: saved {} (mAP50 {:.3} -> {:.3}, recall {:.3} -> {:.3}); {}; {removed} old finders removed",
+            saved.id,
+            fin.map50_before,
+            fin.map50_after,
+            fin.recall_before,
+            fin.recall_after,
+            if fin.switched { "switched on" } else { "not switched on" }
+        ),
+    );
+    fin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("ember-finder-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&d).expect("a temp folder");
+        d
+    }
+
+    #[test]
+    fn only_made_up_ids_are_accepted() {
+        assert!(valid_id("finder-1765000000"));
+        assert!(valid_id("finder-1765000000-2"));
+        assert!(!valid_id(""));
+        assert!(!valid_id("../settings"));
+        assert!(!valid_id("a/b"));
+        assert!(!valid_id("a\\b"));
+        assert!(!valid_id("a b"));
+    }
+
+    #[test]
+    fn saved_finders_are_listed_newest_first_and_pruned_but_never_the_one_in_use() {
+        let root = temp_dir("list");
+        let mut ids = Vec::new();
+        for i in 0..4u64 {
+            let id = format!("finder-{}", 1000 + i);
+            std::fs::write(onnx_path(&root, &id), b"x").unwrap();
+            let m = Meta { id: id.clone(), created: 1000 + i, ..Default::default() };
+            std::fs::write(meta_path(&root, &id), serde_json::to_string(&m).unwrap()).unwrap();
+            ids.push(id);
+        }
+        // a description with no model file next to it is not a finder
+        std::fs::write(meta_path(&root, "finder-9"), r#"{"id":"finder-9","created":9}"#).unwrap();
+        let l = list(&root);
+        assert_eq!(l.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["finder-1003", "finder-1002", "finder-1001", "finder-1000"]);
+        // the oldest is in use: pruning to 2 keeps it, and removes only the one between
+        set_active(&root, Some("finder-1000")).unwrap();
+        assert_eq!(active(&root).as_deref(), Some("finder-1000"));
+        let removed = prune(&root, 2);
+        assert_eq!(removed, 1);
+        let left: Vec<String> = list(&root).into_iter().map(|m| m.id).collect();
+        assert_eq!(left, vec!["finder-1003", "finder-1002", "finder-1000"]);
+        // nothing in use again once the file it names is gone
+        remove_files(&root, "finder-1000");
+        assert_eq!(active(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saving_gives_new_ids_and_writes_the_description_last() {
+        let root = temp_dir("save");
+        let a = save(&root, Meta { note: "first".into(), ..Default::default() }, b"model-a", None).unwrap();
+        let b = save(&root, Meta { note: "second".into(), ..Default::default() }, b"model-b", None).unwrap();
+        assert_ne!(a.id, b.id, "two saves in the same second must not collide");
+        assert_eq!(std::fs::read(onnx_path(&root, &a.id)).unwrap(), b"model-a");
+        assert_eq!(list(&root).len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_run_needs_boxes_and_enough_of_them() {
+        let mut c = boxes::Counts::default();
+        assert!(readiness(&c).unwrap().contains("No stamp boxes"));
+        c.folders = 1;
+        c.train = MIN_TRAIN - 1;
+        c.held = MIN_HELD;
+        assert!(readiness(&c).unwrap().contains("Not enough"));
+        c.train = MIN_TRAIN;
+        c.held = MIN_HELD - 1;
+        assert!(readiness(&c).is_some());
+        c.held = MIN_HELD;
+        assert!(readiness(&c).is_none());
+    }
+
+    #[test]
+    fn lines_are_read_even_when_one_has_a_bad_byte() {
+        let data: Vec<u8> = b"@@STAGE train|go\r\nbad \xff byte\n@@EPOCH 1 5 0.5000".to_vec();
+        let mut got: Vec<String> = Vec::new();
+        for_each_line(&data[..], |l| got.push(l.to_string()));
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], "@@STAGE train|go");
+        assert!(got[1].starts_with("bad "));
+        assert_eq!(got[2], "@@EPOCH 1 5 0.5000");
+    }
+
+    #[test]
+    fn the_report_numbers_are_read_leniently() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"trainPhotos":49,"before":{"map50":0.5},"after":{"map50":0.75,"recall":0.9}}"#).unwrap();
+        assert_eq!(count_of(&v, "trainPhotos"), 49);
+        assert_eq!(count_of(&v, "testPhotos"), 0);
+        assert_eq!(num(&v, "before", "map50"), 0.5);
+        assert_eq!(num(&v, "before", "recall"), 0.0);
+        assert_eq!(num(&v, "after", "recall"), 0.9f32);
+    }
+
+    #[test]
+    fn the_script_that_is_built_in_is_the_real_one() {
+        assert!(SCRIPT.contains("def main()"));
+        assert!(SCRIPT.contains("--machine"));
+        // built from parts: the push tooling rewrites literal web addresses
+        let slashes = format!(":{}", "//");
+        assert!(!SCRIPT.contains(&slashes), "no literal web addresses in the script");
+    }
+}
