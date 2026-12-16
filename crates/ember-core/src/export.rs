@@ -92,9 +92,11 @@ pub fn datetime_for(date: NaiveDate, seq: u32) -> NaiveDateTime {
 
 fn target_path(src: &Path, date: NaiveDate, opts: &ExportOptions) -> Result<PathBuf, String> {
     let name = src.file_name().ok_or("file has no name")?.to_string_lossy().to_string();
+    // "Change the originals" keeps each original's name: a prefixed name would make a NEW file beside the
+    // untouched original instead of changing it.
     let name = match opts.naming {
-        Naming::Keep => name,
-        Naming::DatePrefix => format!("{}_{}", date.format("%Y-%m-%d"), name),
+        Naming::DatePrefix if !opts.in_place => format!("{}_{}", date.format("%Y-%m-%d"), name),
+        _ => name,
     };
     let mut dir = if opts.in_place {
         src.parent().map(Path::to_path_buf).unwrap_or_default()
@@ -105,6 +107,24 @@ fn target_path(src: &Path, date: NaiveDate, opts: &ExportOptions) -> Result<Path
         dir = dir.join(date.format("%Y").to_string());
     }
     Ok(dir.join(name))
+}
+
+/// Where [`export_one`] would write the copy of `src`. A caller that saves many photos uses this to keep two
+/// photos with the same name from being written to the same file.
+pub fn target_for(src: &Path, date: NaiveDate, opts: &ExportOptions) -> Result<PathBuf, String> {
+    target_path(src, date, opts)
+}
+
+/// Is `a` the very same file as `b`, even when the two are written differently (another capital letter, a `..`,
+/// a mapped drive)? Paths that cannot be resolved are taken as different.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
 }
 
 /// The temporary name beside `target`: the WHOLE file name plus `.emberstamp-tmp`. (Replacing the
@@ -162,6 +182,14 @@ fn turn_picture(bytes: &[u8], ext: &str, rotation: u16) -> Result<Vec<u8>, Strin
 /// Write one dated file. `rotation` (clockwise degrees to view upright) is saved as set in
 /// `opts.rotation_save`.
 pub fn export_one(src: &Path, date: NaiveDate, seq: u32, rotation: u16, opts: &ExportOptions) -> ExportResult {
+    match target_path(src, date, opts) {
+        Ok(t) => export_one_to(src, &t, date, seq, rotation, opts),
+        Err(e) => ExportResult { source: src.to_string_lossy().to_string(), target: None, exif_written: false, note: None, error: Some(e) },
+    }
+}
+
+/// [`export_one`] with the file to write chosen by the caller (see [`target_for`]).
+pub fn export_one_to(src: &Path, target: &Path, date: NaiveDate, seq: u32, rotation: u16, opts: &ExportOptions) -> ExportResult {
     let mut res = ExportResult {
         source: src.to_string_lossy().to_string(),
         target: None,
@@ -173,11 +201,9 @@ pub fn export_one(src: &Path, date: NaiveDate, seq: u32, rotation: u16, opts: &E
         r.error = Some(e);
         r
     };
-    let target = match target_path(src, date, opts) {
-        Ok(t) => t,
-        Err(e) => return fail(res, e),
-    };
-    if !opts.in_place && target == src {
+    let target = target.to_path_buf();
+    // A copy must never be written over the photo it is a copy of - however the output folder was spelled.
+    if !opts.in_place && same_file(&target, src) {
         return fail(res, "the output folder is the photo's own folder - choose another one".into());
     }
     let bytes = match fs::read(src) {
@@ -187,6 +213,9 @@ pub fn export_one(src: &Path, date: NaiveDate, seq: u32, rotation: u16, opts: &E
     let dt = datetime_for(date, seq);
     let ext = src.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
     let mut notes: Vec<String> = Vec::new();
+    if opts.in_place && opts.naming == Naming::DatePrefix {
+        notes.push("the name was kept (changing the originals does not rename them)".to_string());
+    }
     let mut data = bytes.clone();
 
     // The turn: in the picture itself, or as a tag.
@@ -334,6 +363,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The same folder written another way (here with a detour through a sub-folder) is still the photo's own folder.
+    #[test]
+    fn a_copy_never_overwrites_the_original_even_when_the_folder_is_spelled_differently() {
+        let dir = tmpdir("same-spelled");
+        let src = dir.join("f.png");
+        RgbImage::from_pixel(4, 4, Rgb([1, 2, 3])).save(&src).unwrap();
+        let before = fs::read(&src).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let detour = dir.join("sub").join("..");
+        let opts = ExportOptions { output_dir: Some(detour.to_string_lossy().to_string()), ..Default::default() };
+        let r = export_one(&src, date(), 0, 0, &opts);
+        assert!(r.error.is_some(), "must refuse");
+        assert_eq!(fs::read(&src).unwrap(), before, "the original is untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The turn on a PNG is in the picture itself, because PNG viewers mostly ignore a tag.
     #[test]
     fn a_png_is_turned_in_the_picture() {
@@ -417,6 +462,24 @@ mod tests {
         assert!(r.error.is_none(), "{:?}", r.error);
         assert_eq!(fs::read(&backup).unwrap(), before, "the first backup is the true original");
         assert!(names_in(&dir.join(BACKUP_DIR)).iter().all(|n| !n.contains("tmp")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Changing the originals changes them: with the date-prefix name chosen it must not make a renamed copy beside
+    /// an original that is left as it was.
+    #[test]
+    fn changing_the_originals_keeps_their_names_even_with_a_date_prefix() {
+        let dir = tmpdir("inplace-prefix");
+        let src = dir.join("e.png");
+        RgbImage::from_pixel(4, 4, Rgb([5, 6, 7])).save(&src).unwrap();
+        let before = fs::read(&src).unwrap();
+        let opts = ExportOptions { in_place: true, naming: Naming::DatePrefix, ..Default::default() };
+        let r = export_one(&src, date(), 0, 0, &opts);
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(PathBuf::from(r.target.clone().unwrap()), src);
+        assert!(r.note.unwrap_or_default().contains("name was kept"));
+        assert_eq!(names_in(&dir), vec![BACKUP_DIR.to_string(), "e.png".to_string()], "no renamed copy beside the original");
+        assert_ne!(fs::read(&src).unwrap(), before, "the original itself was changed");
         let _ = fs::remove_dir_all(&dir);
     }
 

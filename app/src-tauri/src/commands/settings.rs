@@ -15,6 +15,13 @@ pub fn save_settings(app: AppHandle, state: State<'_, AppState>, mut settings: S
     // The remembered stamp spots are kept by the app itself (see state.rs). The screen's copy may be
     // older than they are, so whatever it sends back for them is ignored.
     settings.engine.spots.clear();
+    // So are the folder you read last and whether sub-folders were included: reading a folder saves them, and the
+    // window's copy of the settings is older than that. Without this, changing any unrelated setting afterwards
+    // put the old folder back.
+    if let Ok(cur) = state.settings.lock() {
+        settings.last_folder = cur.last_folder.clone();
+        settings.recursive = cur.recursive;
+    }
     settings.save(&state.config_dir)?;
     let level = settings.log_level;
     let neighbors_changed = state.settings.lock().map(|s| s.neighbors != settings.neighbors).unwrap_or(false);

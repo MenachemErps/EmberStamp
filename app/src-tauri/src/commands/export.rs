@@ -1,9 +1,9 @@
 use crate::state::{AppState, ReviewStatus};
 use chrono::NaiveDate;
-use ember_core::export::{export_one, ExportOptions, ExportResult};
+use ember_core::export::{export_one_to, target_for, ExportOptions, ExportResult};
 use serde::Serialize;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -36,6 +36,49 @@ pub struct ExportSummary {
     pub with_notes: usize,
     pub output_dir: Option<String>,
     pub results: Vec<ExportResult>,
+}
+
+/// A path in a form that is the same however it was written (slashes, capital letters), for telling whether two
+/// photos are about to be saved under one name. (Windows does not tell `A.jpg` from `a.jpg`.)
+fn name_key(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+/// A file name no earlier photo in this save was written under. A second photo called `IMG_1.jpg` becomes
+/// `IMG_1_2.jpg`, a third `IMG_1_3.jpg`, and so on. Returns the name and whether it had to be changed.
+/// Without this, a folder with sub-folders (each with its own `IMG_0001.jpg`) saved the later photos over the
+/// earlier ones, and the summary still counted every one as saved.
+fn unique_target(target: PathBuf, used: &mut HashSet<String>) -> (PathBuf, bool) {
+    if used.insert(name_key(&target)) {
+        return (target, false);
+    }
+    let stem = target.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = target.extension().map(|e| e.to_string_lossy().to_string());
+    let mut n = 2u32;
+    loop {
+        let name = match &ext {
+            Some(e) => format!("{stem}_{n}.{e}"),
+            None => format!("{stem}_{n}"),
+        };
+        let candidate = target.with_file_name(name);
+        if used.insert(name_key(&candidate)) {
+            return (candidate, true);
+        }
+        n += 1;
+    }
+}
+
+/// Save one photo; a panic inside becomes an error for that photo instead of ending the whole save (which would
+/// leave the window waiting for a result that never comes).
+fn guarded_export(src: &Path, target: &Path, date: NaiveDate, seq: u32, rotation: u16, opts: &ExportOptions) -> ExportResult {
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| export_one_to(src, target, date, seq, rotation, opts)));
+    run.unwrap_or_else(|_| ExportResult {
+        source: src.to_string_lossy().to_string(),
+        target: None,
+        exif_written: false,
+        note: None,
+        error: Some("saving this photo failed unexpectedly".to_string()),
+    })
 }
 
 /// Save dated copies of every photo that has a date and is `ok` or confirmed (and, if asked,
@@ -76,10 +119,27 @@ pub fn export_photos(app: AppHandle, options: ExportOptions, include_unchecked: 
     std::thread::spawn(move || {
         let state = app2.state::<AppState>();
         let mut per_day: HashMap<NaiveDate, u32> = HashMap::new();
+        let mut used: HashSet<String> = HashSet::new();
         let mut results = Vec::with_capacity(total);
         for (i, (id, path, date, rotation)) in jobs.into_iter().enumerate() {
             let seq = per_day.entry(date).or_insert(0);
-            let res = export_one(Path::new(&path), date, *seq, rotation, &options);
+            let src = Path::new(&path);
+            let res = match target_for(src, date, &options) {
+                Ok(t) => {
+                    let (target, renamed) = unique_target(t, &mut used);
+                    let mut res = guarded_export(src, &target, date, *seq, rotation, &options);
+                    if renamed && res.error.is_none() {
+                        let shown = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        let why = format!("saved as {shown} because another photo in this save already has that name");
+                        res.note = Some(match res.note.take() {
+                            Some(old) => format!("{old}; {why}"),
+                            None => why,
+                        });
+                    }
+                    res
+                }
+                Err(e) => ExportResult { source: path.clone(), target: None, exif_written: false, note: None, error: Some(e) },
+            };
             *seq += 1;
             if let Some(t) = &res.target {
                 let t = t.clone();
@@ -125,4 +185,25 @@ pub fn reveal(path: String) -> Result<(), String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let cmd = "xdg-open";
     std::process::Command::new(cmd).arg(dir).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_photos_with_one_name_get_two_files() {
+        let mut used = HashSet::new();
+        let a = PathBuf::from("out/IMG_1.jpg");
+        assert_eq!(unique_target(a.clone(), &mut used), (a.clone(), false));
+        assert_eq!(unique_target(a.clone(), &mut used), (PathBuf::from("out/IMG_1_2.jpg"), true));
+        // capital letters do not make a different file on Windows
+        assert_eq!(unique_target(PathBuf::from("OUT/img_1.JPG"), &mut used), (PathBuf::from("OUT/img_1_3.JPG"), true));
+        // a different folder is a different file
+        assert_eq!(unique_target(PathBuf::from("out/1998/IMG_1.jpg"), &mut used), (PathBuf::from("out/1998/IMG_1.jpg"), false));
+        // no extension
+        let mut used = HashSet::new();
+        assert_eq!(unique_target(PathBuf::from("out/scan"), &mut used), (PathBuf::from("out/scan"), false));
+        assert_eq!(unique_target(PathBuf::from("out/scan"), &mut used), (PathBuf::from("out/scan_2"), true));
+    }
 }
