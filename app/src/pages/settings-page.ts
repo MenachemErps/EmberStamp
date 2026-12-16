@@ -1,5 +1,6 @@
 import { LitElement, css, html, nothing } from "lit";
 import "../components/teach-card";
+import "../components/finder-card";
 import { api, errorText } from "../services/api";
 import type {
   AiMode, AiProvider, AiSettings, Appearance, DateOrder, EngineOptions, LogInfo, LogLevel, MarksInfo, Settings,
@@ -488,6 +489,8 @@ export class SettingsPage extends LitElement {
         </div>
 
         <teach-card></teach-card>
+
+        <finder-card></finder-card>
 
         ${this.renderTraining(s)}
 
