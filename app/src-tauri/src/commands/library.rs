@@ -1,5 +1,5 @@
 use super::export::EXPORTING;
-use crate::services::scanner;
+use crate::services::{scanner, teach};
 use crate::state::{AppState, PhotoRecord};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -15,6 +15,10 @@ pub fn start_scan(app: AppHandle, folder: String, recursive: bool) -> Result<usi
     // Reading replaces the photo list; a save in progress is still working from it.
     if EXPORTING.load(Ordering::SeqCst) {
         return Err("wait for the dated copies to finish saving first".into());
+    }
+    // Teaching the reader uses every core; reading a folder at the same time would crawl.
+    if teach::running() {
+        return Err("wait for the teaching run to finish (or stop it) first".into());
     }
     {
         let state = app.state::<AppState>();

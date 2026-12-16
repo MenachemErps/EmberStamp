@@ -6,6 +6,7 @@ pub mod library;
 pub mod review;
 pub mod settings;
 pub mod spots;
+pub mod teach;
 
 /// Run blocking work off the async runtime and flatten the errors.
 pub async fn blocking<T, F>(f: F) -> Result<T, String>
