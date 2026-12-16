@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod backup;
 pub mod consensus;
 pub mod decide;
 pub mod finder_teach;
