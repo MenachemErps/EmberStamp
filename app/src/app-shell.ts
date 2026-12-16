@@ -5,6 +5,7 @@ import "./components/status-chip";
 import "./components/photo-stage";
 import "./components/stamp-panel";
 import "./components/toast-host";
+import "./components/work-offer";
 import "./pages/scan-page";
 import "./pages/review-page";
 import "./pages/export-page";
@@ -46,7 +47,7 @@ export class EmberApp extends LitElement {
       default:
         page = html`<scan-page></scan-page>`;
     }
-    return html`<nav-rail></nav-rail><main>${page}</main><toast-host></toast-host>`;
+    return html`<nav-rail></nav-rail><main>${page}</main><toast-host></toast-host><work-offer></work-offer>`;
   }
 }
 customElements.define("ember-app", EmberApp);
