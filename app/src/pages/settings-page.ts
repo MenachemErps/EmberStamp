@@ -1,4 +1,5 @@
 import { LitElement, css, html, nothing } from "lit";
+import "../components/teach-card";
 import { api, errorText } from "../services/api";
 import type {
   AiMode, AiProvider, AiSettings, Appearance, DateOrder, EngineOptions, LogInfo, LogLevel, MarksInfo, Settings,
@@ -137,9 +138,9 @@ export class SettingsPage extends LitElement {
     this.testResult = null;
     try {
       const r = await api.testAi(s.ai);
-      this.testResult = `✓ Working - the model replied “${r.trim()}”`;
+      this.testResult = `\u2713 Working - the model replied \u201c${r.trim()}\u201d`;
     } catch (e) {
-      this.testResult = `✗ ${errorText(e)}`;
+      this.testResult = `\u2717 ${errorText(e)}`;
     } finally {
       this.testing = false;
     }
@@ -212,7 +213,7 @@ export class SettingsPage extends LitElement {
   private async saveAllTraining() {
     if (this.trainingBusy) return;
     this.trainingBusy = true;
-    this.trainingNote = "Saving the crop of every confirmed photo - this reads each scan again, so it takes a while…";
+    this.trainingNote = "Saving the crop of every confirmed photo - this reads each scan again, so it takes a while\u2026";
     try {
       this.trainingNote = (await api.trainingSaveAll()).message;
     } catch (e) {
@@ -361,7 +362,7 @@ export class SettingsPage extends LitElement {
       <div class="text">
         <div class="body-large">${sp.name || `Spot ${i + 1}`}</div>
         <div class="body-medium muted">
-          ${pc(sp.w)} × ${pc(sp.h)} box, ${pc(sp.x)} across and ${pc(sp.y)} down the upright print ·
+          ${pc(sp.w)} \u00d7 ${pc(sp.h)} box, ${pc(sp.x)} across and ${pc(sp.y)} down the upright print \u00b7
           ${sp.samples > 0 ? `learned from ${sp.samples} photos` : "marked by hand"}
         </div>
       </div>
@@ -455,10 +456,10 @@ export class SettingsPage extends LitElement {
 
         <div class="card">
           <h2 class="title-large">Reading the stamp</h2>
-          ${this.toggle("Prints are standard 4×6", "Look only along the long edges near the corners. Turn off for other print shapes to search whole edges.", e.printLayout, (v) => this.engine({ printLayout: v }))}
+          ${this.toggle("Prints are standard 4\u00d76", "Look only along the long edges near the corners. Turn off for other print shapes to search whole edges.", e.printLayout, (v) => this.engine({ printLayout: v }))}
           ${this.slider("How far along the edge", "Length of each corner window, as a share of the long side.", e.windowLength, 0.2, 0.7, 0.05, pct, (v) => this.engine({ windowLength: v }))}
           ${this.slider("How deep into the photo", "Height of each corner window, as a share of the short side.", e.windowDepth, 0.06, 0.3, 0.01, pct, (v) => this.engine({ windowDepth: v }))}
-          ${this.slider("Digit size", "Typical digit height as a share of the long side (about 2% on many 4×6 prints; some cameras print 3-4%). The log shows the size the app measures on your photos.", e.digitHeight, 0.01, 0.07, 0.0025, (v) => `${(v * 100).toFixed(1)}%`, (v) => this.engine({ digitHeight: v }))}
+          ${this.slider("Digit size", "Typical digit height as a share of the long side (about 2% on many 4\u00d76 prints; some cameras print 3-4%). The log shows the size the app measures on your photos.", e.digitHeight, 0.01, 0.07, 0.0025, (v) => `${(v * 100).toFixed(1)}%`, (v) => this.engine({ digitHeight: v }))}
           ${this.slider("Sure enough to skip review", "Readings at least this confident are marked Read; the rest wait in Review.", e.acceptConfidence, 0.3, 0.95, 0.05, pct, (v) => this.engine({ acceptConfidence: v }))}
           <div class="opt">
             <div class="text"><div class="body-large">Date order</div><div class="body-medium muted">When month and day could be swapped (6 4 '99).</div></div>
@@ -485,6 +486,8 @@ export class SettingsPage extends LitElement {
             </div>
           </div>
         </div>
+
+        <teach-card></teach-card>
 
         ${this.renderTraining(s)}
 
@@ -520,7 +523,7 @@ export class SettingsPage extends LitElement {
             <div class="row">
               <md-outlined-button ?disabled=${this.testing} @click=${this.test}><md-icon slot="icon">network_check</md-icon>Test</md-outlined-button>
               ${this.testing ? html`<md-circular-progress indeterminate style="--md-circular-progress-size:24px"></md-circular-progress>` : nothing}
-              ${this.testResult ? html`<span class="body-medium ${this.testResult.startsWith("✓") ? "ok" : "bad"}">${this.testResult}</span>` : nothing}
+              ${this.testResult ? html`<span class="body-medium ${this.testResult.startsWith("\u2713") ? "ok" : "bad"}">${this.testResult}</span>` : nothing}
             </div>
           </div>
           ${this.toggle("Remember keys on this PC", "Saved in your settings file in plain text. Off: keys are forgotten when the app closes.", a.rememberKeys, (v) => this.ai({ rememberKeys: v }))}

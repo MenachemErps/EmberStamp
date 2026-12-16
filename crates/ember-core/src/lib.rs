@@ -42,6 +42,10 @@
 //! `EngineOptions::date_hints` (set by the app, one photo at a time) lets neighbouring photos' dates nudge the
 //! reader towards a date it has real evidence for (see [`constrain`]); with no hints, nothing changes.
 //!
+//! [`learn`] lets the reader teach itself from the stamps you confirm: it trains on them, tests on stamps it has
+//! not seen, and writes an ordinary reader file. [`stampnet::install_override`] switches the engine to such a file
+//! at run time without rebuilding.
+//!
 //! `analyze_image`, `analyze_path` and `read_marked` below are [`boost`]'s; `engine::analyze_image` is
 //! the plain search under them, and [`spot`] the spot-aware one in between. [`diag`] collects a
 //! plain-language trace of what they did, for the app's log, when the app turns it on.
@@ -58,6 +62,7 @@ pub mod export;
 pub mod finder;
 pub mod imageops;
 pub mod layout;
+pub mod learn;
 pub mod line_finder;
 pub mod model;
 pub mod sevenseg;

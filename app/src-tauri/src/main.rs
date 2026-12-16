@@ -18,7 +18,9 @@ fn main() {
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             let state = state::AppState::load(dir.clone());
-            services::logger::init(dir, state.settings().log_level);
+            services::logger::init(dir.clone(), state.settings().log_level);
+            // Use the reader the app taught itself last time (the built-in one if there is none, or it cannot be loaded).
+            services::teach::apply_active(&dir);
             app.manage(state);
             Ok(())
         })
@@ -55,6 +57,16 @@ fn main() {
             commands::review::auto_rotate_all,
             commands::export::export_photos,
             commands::export::reveal,
+            commands::teach::teach_status,
+            commands::teach::teach_start,
+            commands::teach::teach_stop,
+            commands::teach::teach_use,
+            commands::teach::teach_delete,
+            commands::teach::teach_export,
+            commands::teach::teach_keep,
+            commands::teach::teach_add_folder,
+            commands::teach::teach_remove_folder,
+            commands::teach::teach_reread_unsure,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Emberstamp");

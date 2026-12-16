@@ -1,4 +1,5 @@
 import { LitElement, css, html, nothing } from "lit";
+import "../components/teach-card";
 import { api, errorText } from "../services/api";
 import { revokeUrl, toBlobUrl } from "../services/blobs";
 import { normalizeDate, pretty } from "../services/dates";
@@ -612,6 +613,9 @@ export class ReviewPage extends LitElement {
                 Auto-rotate may show the AI the whole photo
               </label>
             </div>`
+          : nothing}
+        ${!store.scanning && store.records.length > 0 && store.count("check", "no_stamp", "error") === 0
+          ? html`<teach-card compact></teach-card>`
           : nothing}
       </div>
       <md-chip-set>
