@@ -357,9 +357,12 @@ export class TeachCard extends LitElement {
         ? html`<div class="body-medium" role="status">This version of the program came with a different built-in reader than the one your taught reader started from. Your taught reader is still in use; teaching again will start from it.</div>`
         : nothing}
       <div class="r">
-        <md-filled-button ?disabled=${!!this.busy || s.ready !== null} @click=${() => void this.start(false)}><md-icon slot="icon">school</md-icon>Teach now</md-filled-button>
-        <md-text-button ?disabled=${!!this.busy || s.ready !== null} title="Also adjusts the first layers and may take up to an hour" @click=${() => void this.start(true)}>Longer, more thorough run</md-text-button>
+        <md-filled-button ?disabled=${!!this.busy || s.ready !== null} title="Up to 1,200 steps, about 20 minutes at most; the first layers are left alone"
+          @click=${() => void this.start(false)}><md-icon slot="icon">school</md-icon>Teach now</md-filled-button>
+        <md-text-button ?disabled=${!!this.busy || s.ready !== null} title="Up to 6,000 steps (as long as a full PC run) and every layer is adjusted - can take up to about 2 hours"
+          @click=${() => void this.start(true)}>Long run (up to 6,000 steps)</md-text-button>
       </div>
+      <div class="body-small muted">Teach now: up to 1,200 steps. Long run: up to 6,000. Both stop early once the test stamps stop improving.</div>
       ${s.ready ? html`<div class="body-medium muted">${s.ready}</div>` : nothing}`;
   }
 
