@@ -1,5 +1,6 @@
 //! Everything the app keeps in memory while it runs.
 
+use crate::services::saved_work;
 use crate::services::settings_store::Settings;
 use ember_core::{Analysis, Corner, StampSpot};
 use image::RgbImage;
@@ -230,24 +231,44 @@ impl AppState {
         recs.get(id).cloned().ok_or_else(|| format!("no photo #{id}"))
     }
 
+    /// Change one photo. Every change to a photo goes through here (or [`update_record_if`](Self::update_record_if)), so
+    /// this is also where your decisions are remembered (see `services/saved_work.rs`): when what the change did to the photo
+    /// was to change YOUR decision about it (a date confirmed, a photo left undated, a turn, one of those undone), a line is
+    /// written. A change that is not a decision - a reading, an export - writes nothing.
     pub fn update_record<F: FnOnce(&mut PhotoRecord)>(&self, id: usize, f: F) -> Result<PhotoRecord, String> {
-        let mut recs = self.records.lock().map_err(|_| "busy".to_string())?;
-        let r = recs.get_mut(id).ok_or_else(|| format!("no photo #{id}"))?;
-        f(r);
-        Ok(r.clone())
+        let (out, changed) = {
+            let mut recs = self.records.lock().map_err(|_| "busy".to_string())?;
+            let r = recs.get_mut(id).ok_or_else(|| format!("no photo #{id}"))?;
+            let before = saved_work::decision_of(r);
+            f(r);
+            let changed = saved_work::decision_of(r) != before;
+            (r.clone(), changed)
+        };
+        if changed {
+            saved_work::record(&self.config_dir, &out);
+        }
+        Ok(out)
     }
 
     /// [`update_record`](Self::update_record) for a job that takes a while (a read with the AI, a turn of every photo):
     /// it only writes when photo number `id` is still the file `path`. Reading a new folder replaces the whole list, and
     /// a job that started before that must not write its answer onto whatever photo now has that number.
     pub fn update_record_if<F: FnOnce(&mut PhotoRecord)>(&self, id: usize, path: &str, f: F) -> Result<PhotoRecord, String> {
-        let mut recs = self.records.lock().map_err(|_| "busy".to_string())?;
-        let r = recs.get_mut(id).ok_or_else(|| format!("no photo #{id}"))?;
-        if r.path != path {
-            return Err("the photos were replaced while this was being read".to_string());
+        let (out, changed) = {
+            let mut recs = self.records.lock().map_err(|_| "busy".to_string())?;
+            let r = recs.get_mut(id).ok_or_else(|| format!("no photo #{id}"))?;
+            if r.path != path {
+                return Err("the photos were replaced while this was being read".to_string());
+            }
+            let before = saved_work::decision_of(r);
+            f(r);
+            let changed = saved_work::decision_of(r) != before;
+            (r.clone(), changed)
+        };
+        if changed {
+            saved_work::record(&self.config_dir, &out);
         }
-        f(r);
-        Ok(r.clone())
+        Ok(out)
     }
 
     /// Decode a scan (or take it from the cache). The one used last is kept longest.

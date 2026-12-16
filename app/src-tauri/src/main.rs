@@ -23,6 +23,8 @@ fn main() {
             services::teach::apply_active(&dir);
             // Likewise the stamp finder: yours if you chose one and it loads, otherwise Will Pike's built-in one.
             services::finder_teach::apply_active(&dir);
+            // Whether your review work is remembered (Settings > Your work).
+            services::saved_work::init(&dir);
             app.manage(state);
             Ok(())
         })
@@ -40,6 +42,11 @@ fn main() {
             commands::crops::crops_pending,
             commands::crops::crops_accept,
             commands::crops::crops_remove,
+            commands::work::work_status,
+            commands::work::work_set_off,
+            commands::work::work_check,
+            commands::work::work_restore,
+            commands::work::work_forget,
             commands::spots::remember_spot,
             commands::spots::learn_spots,
             commands::spots::update_spots,

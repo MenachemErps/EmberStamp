@@ -5,6 +5,7 @@ pub mod finder_teach;
 pub mod logger;
 pub mod marks;
 pub mod preview;
+pub mod saved_work;
 pub mod scanner;
 pub mod settings_store;
 pub mod teach;
