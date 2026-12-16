@@ -1,6 +1,6 @@
 [package]
-name = "emberstamp"
-description = "Emberstamp - reads the date stamp on scanned film prints"
+name = "retrodate"
+description = "RetroDate - reads the date stamp on scanned film prints"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

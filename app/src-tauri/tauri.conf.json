@@ -1,7 +1,7 @@
 {
-  "productName": "Emberstamp",
+  "productName": "RetroDate",
   "version": "0.1.0",
-  "identifier": "io.github.tomtechch.emberstamp",
+  "identifier": "io.github.menachemerps.retrodate",
   "build": {
     "frontendDist": "../dist",
     "beforeDevCommand": "npm run dev",
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Emberstamp",
+        "title": "RetroDate",
         "width": 1320,
         "height": 860,
         "minWidth": 960,
