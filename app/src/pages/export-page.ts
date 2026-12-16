@@ -71,7 +71,7 @@ export class ExportPage extends LitElement {
       store.exporting = true;
       store.exportSummary = null;
       store.exportProgress = null;
-      store.toast("Saving…");
+      store.toast("Saving\u2026");
       await api.exportPhotos(o, this.includeUnchecked);
     } catch (e) {
       store.exporting = false;
@@ -110,8 +110,8 @@ export class ExportPage extends LitElement {
             <md-filled-tonal-button ?disabled=${store.exporting} @click=${this.chooseOut}>Choose</md-filled-tonal-button>
           </div>
           <div class="opt">
-            <div class="text"><div class="body-large">File names</div><div class="body-medium muted">Keep the scan's name, or put the date first so files sort by date.</div></div>
-            <md-outlined-select .value=${o.naming} @change=${(e: Event) => this.set({ naming: (e.target as HTMLSelectElement).value as Naming })}>
+            <div class="text"><div class="body-large">File names</div><div class="body-medium muted">${o.inPlace ? "Not used while you change the originals: each keeps its own name (a renamed file would be a new file beside the untouched original)." : "Keep the scan's name, or put the date first so files sort by date."}</div></div>
+            <md-outlined-select ?disabled=${o.inPlace} .value=${o.naming} @change=${(e: Event) => this.set({ naming: (e.target as HTMLSelectElement).value as Naming })}>
               <md-select-option value="keep"><div slot="headline">Keep the name</div></md-select-option>
               <md-select-option value="date_prefix"><div slot="headline">1998-07-15_name</div></md-select-option>
             </md-outlined-select>
@@ -127,7 +127,13 @@ export class ExportPage extends LitElement {
           </div>
           ${this.toggle("Write the date inside the file", "EXIF DateTimeOriginal for JPEG and PNG, without re-compressing the picture. (A tag-only turn needs this on.)", o.writeExif, (v) => this.set({ writeExif: v }))}
           ${this.toggle("Set the file's date", "Modified date = photo date (noon, one second apart to keep scan order).", o.setFileTime, (v) => this.set({ setFileTime: v }))}
-          ${this.toggle("A folder per year", "Copies go into 1998\\, 1999\\ …", o.yearFolders, (v) => this.set({ yearFolders: v }))}
+          ${this.toggle(
+            "A folder per year",
+            o.inPlace ? "Not used while you change the originals: they stay where they are." : "Copies go into 1998\\, 1999\\ \u2026",
+            o.yearFolders,
+            (v) => this.set({ yearFolders: v }),
+            o.inPlace,
+          )}
           ${this.toggle("Change the originals instead", "Not recommended. Each original is backed up first, in one .emberstamp-backups folder beside the photos, and the backup is checked. A backup that is already there is never replaced.", o.inPlace, (v) => this.set({ inPlace: v }))}
         </div>
         <div class="card filled col">
@@ -149,7 +155,7 @@ export class ExportPage extends LitElement {
                 ${sum.outputDir ? html`<md-outlined-button @click=${() => void api.reveal(sum.outputDir ?? "").catch((e) => store.fail(e))}><md-icon slot="icon">folder_open</md-icon>Open folder</md-outlined-button>` : nothing}
                 <div>
                   ${sum.results.filter((r) => r.error || r.note).slice(0, 50).map(
-                    (r) => html`<div class="result body-small"><b>${r.source.split(/[\\/]/).pop()}</b>
+                    (r) => html`<div class="result body-small"><b>${r.source.split(/[\\\\/]/).pop()}</b>
                       <span class=${r.error ? "err" : "muted"}>${r.error ?? r.note}</span></div>`,
                   )}
                 </div>`
@@ -159,10 +165,10 @@ export class ExportPage extends LitElement {
     </div>`;
   }
 
-  private toggle(title: string, help: string, value: boolean, onChange: (v: boolean) => void) {
+  private toggle(title: string, help: string, value: boolean, onChange: (v: boolean) => void, disabled = false) {
     return html`<div class="opt">
       <div class="text"><div class="body-large">${title}</div><div class="body-medium muted">${help}</div></div>
-      <md-switch ?selected=${value} @change=${(e: Event) => onChange((e.target as Switchy).selected)}></md-switch>
+      <md-switch ?selected=${value} ?disabled=${disabled} @change=${(e: Event) => onChange((e.target as Switchy).selected)}></md-switch>
     </div>`;
   }
 }
