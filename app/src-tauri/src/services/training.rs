@@ -2,10 +2,14 @@
 //! photo and saved, with the date written the way the stamp prints it, to a folder you choose - in the
 //! `labels.csv` layout `tools/stampnet/train_stamps.py` reads (`--real <folder>`).
 //!
+//! Where the stamp was on the photo is written too, to `boxes.csv` in the same folder (see
+//! `ember_core::learn::boxes`): that is what the stamp *finder* learns from, since a crop alone does not say
+//! where on the photo it was cut.
+//!
 //! Off until you switch it on (Settings > Teach the reader). It runs in the background and never gets in
 //! your way: if a crop cannot be saved it is logged and reported, and your date is kept either way.
-//! Your scans are only read. In the chosen folder only `labels.csv` and the `crops` folder are written;
-//! any other rows already in `labels.csv` (your older hand-made crops) are left exactly as they are.
+//! Your scans are only read. In the chosen folder only `labels.csv`, `boxes.csv` and the `crops` folder are
+//! written; any other rows already in `labels.csv` (your older hand-made crops) are left exactly as they are.
 //!
 //! A label is only trusted when it is safe to:
 //! * the reader read this stamp as the date you confirmed -> its own reading is the label (`how=read`);
@@ -19,10 +23,14 @@
 //! * otherwise (you typed a different date) the reader may have cut the wrong place, so the label is
 //!   the date in the stamp's order with a `?` in front (`how=check`).
 //!   `train_stamps.py` leaves `?` rows out until you delete the `?` after a look.
+//!
+//! The box in `boxes.csv` carries the same `how`, and the finder's trainer uses only `marked`, `read` and
+//! `enhanced` boxes.
 
 use crate::services::logger;
 use crate::state::{AppState, PhotoRecord, ReviewStatus};
 use chrono::Datelike;
+use ember_core::learn::boxes;
 use ember_core::{upright_crop, Corner, EngineOptions, Reading, Rect};
 use image::{ImageFormat, RgbImage};
 use serde::Serialize;
@@ -188,6 +196,21 @@ pub fn info(state: &AppState) -> TrainingInfo {
     TrainingInfo { enabled: s.training.enabled, folder, rows, unsure }
 }
 
+/// The row for `boxes.csv`: where on the whole photo the stamp is, in the photo's own pixels.
+/// `None` when the box is too small or not on the photo (nothing sensible to learn from).
+fn box_row(rec: &PhotoRecord, img: &RgbImage, best: &Reading, how: &str, date: &str) -> Option<boxes::BoxRow> {
+    let row = boxes::BoxRow {
+        photo: rec.path.clone(),
+        width: img.width(),
+        height: img.height(),
+        rect: best.stamp.clamp_to(img.width(), img.height()),
+        rotation: best.rotation,
+        how: how.to_string(),
+        date: date.to_string(),
+    };
+    row.valid().then_some(row)
+}
+
 fn save_one(folder: &Path, rec: &PhotoRecord, img: &RgbImage, engine: &EngineOptions) -> Result<Saved, String> {
     let Some(date) = rec.date.as_deref() else { return Ok(Saved::NoStamp) };
     let Some(best) = rec.analysis.as_ref().and_then(|a| a.best.as_ref()) else {
@@ -213,14 +236,18 @@ fn save_one(folder: &Path, rec: &PhotoRecord, img: &RgbImage, engine: &EngineOpt
     let rel = format!("{CROPS}/{name}");
     let row = vec![rel.clone(), text.clone(), rec.path.clone(), date.to_string(), how.to_string()];
     upsert_row(folder, &rel, Some(row))?;
+    // Where the stamp is, for the finder. A box that makes no sense replaces an older one with nothing.
+    boxes::upsert(folder, &rec.path, box_row(rec, img, best, how, date))
+        .map_err(|e| format!("the crop was saved, but where the stamp is was not: {e}"))?;
     Ok(if text.starts_with('?') { Saved::Unsure } else { Saved::Sure })
 }
 
-/// The photo no longer has a confirmed date: take its crop out again.
+/// The photo no longer has a confirmed date: take its crop (and its box) out again.
 fn remove_one(folder: &Path, rec: &PhotoRecord) -> Result<(), String> {
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let name = file_name(rec);
     let rel = format!("{CROPS}/{name}");
+    boxes::upsert(folder, &rec.path, None)?;
     if upsert_row(folder, &rel, None)? {
         let _ = std::fs::remove_file(folder.join(CROPS).join(&name));
     }
