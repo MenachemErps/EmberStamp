@@ -1,5 +1,6 @@
 // Saved review work: the bridge to app/src-tauri/src/services/saved_work.rs. Kept in its own file, like finder-api.ts and
-// crop-api.ts. Types mirror the Rust structs there (camelCase on both sides).
+// crop-api.ts. Types mirror the Rust structs there (camelCase on both sides). It also holds the data backup
+// (app/src-tauri/src/services/backup.rs), which belongs on the same Settings card.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -23,6 +24,14 @@ export interface WorkStatus {
   saved: number;
 }
 
+/** What a backup made. */
+export interface BackupDone {
+  /** The folder that was made. */
+  folder: string;
+  /** How many files it holds. */
+  files: number;
+}
+
 export const workApi = {
   status: () => invoke<WorkStatus>("work_status"),
   /** Switch remembering and offering off (true) or on (false). What was kept stays. */
@@ -33,6 +42,8 @@ export const workApi = {
   restore: () => invoke<SavedWorkOffer>("work_restore"),
   /** Forget everything that was kept. */
   forget: () => invoke<void>("work_forget"),
+  /** Copy everything RetroDate keeps into a new folder inside `dest`. */
+  backup: (dest: string) => invoke<BackupDone>("backup_data", { dest }),
 };
 
 function on<T>(name: string, cb: (payload: T) => void): Promise<UnlistenFn> {

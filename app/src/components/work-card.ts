@@ -1,5 +1,5 @@
 import { LitElement, css, html, nothing } from "lit";
-import { errorText } from "../services/api";
+import { api, errorText } from "../services/api";
 import { workApi } from "../services/work-api";
 import type { WorkStatus } from "../services/work-api";
 import { layout, typescale } from "../theme/shared-styles";
@@ -9,7 +9,7 @@ type Switchy = HTMLElement & { selected: boolean };
 /**
  * Settings > Your work: whether RetroDate remembers the dates you confirm, the photos you leave without a date and the turns
  * you give, so that reading a folder again can offer to bring them back. On by default; this is where it is switched off, and
- * where what was kept is forgotten.
+ * where what was kept is forgotten. It is also where everything RetroDate keeps can be copied to a folder you choose.
  */
 export class WorkCard extends LitElement {
   static properties = {
@@ -83,6 +83,24 @@ export class WorkCard extends LitElement {
     }
   }
 
+  /** Copy everything RetroDate keeps into a new folder inside one you choose. Nothing is changed or removed. */
+  private async backUp() {
+    if (this.busy) return;
+    const dest = await api.pickFolder("Choose a folder for the backup (not inside RetroDate's own data folder)");
+    if (!dest) return;
+    this.busy = true;
+    this.sure = false;
+    this.note = { text: "Copying\u2026", error: false };
+    try {
+      const b = await workApi.backup(dest);
+      this.note = { text: `Saved ${b.files} ${b.files === 1 ? "file" : "files"} to ${b.folder}`, error: false };
+    } catch (e) {
+      this.note = { text: errorText(e), error: true };
+    } finally {
+      this.busy = false;
+    }
+  }
+
   static styles = [
     typescale,
     layout,
@@ -123,6 +141,18 @@ export class WorkCard extends LitElement {
           <md-icon slot="icon">delete_sweep</md-icon>${this.sure ? "Really forget all of it?" : "Forget what was kept"}
         </md-outlined-button>
         ${this.sure ? html`<md-text-button @click=${() => (this.sure = false)}>No</md-text-button>` : nothing}
+      </div>
+      <div class="opt" style="margin-top:12px">
+        <div class="text">
+          <div class="body-large">Back up everything RetroDate keeps</div>
+          <div class="body-medium muted">
+            Copies your settings, the readers and finders you taught, your remembered review work and the pictures of your confirmed
+            stamps into a new folder inside one you choose. Nothing is changed or removed, and the log and the finder's training set
+            are left out. To go back to a backup, close RetroDate and copy the files from the backup folder into RetroDate's data
+            folder (your settings folder, named io.github.menachemerps.retrodate).
+          </div>
+        </div>
+        <md-outlined-button ?disabled=${this.busy} @click=${() => void this.backUp()}><md-icon slot="icon">backup</md-icon>Back up\u2026</md-outlined-button>
       </div>
       ${this.note ? html`<div class="body-medium ${this.note.error ? "bad" : ""}" style="padding-top:8px" role="status">${this.note.text}</div>` : nothing}
     </div>`;
