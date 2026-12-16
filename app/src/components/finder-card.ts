@@ -28,10 +28,10 @@ function when(secs: number): string {
 }
 
 /**
- * The stamp finder: the model that says where on a whole photo the date stamp is. The one built into the program is
- * Will Pike's and is always the default. This card teaches a copy of it on your own confirmed photos (the work is done by
- * a Python program on this PC, started and watched from here), keeps what comes out, and only switches to it when it is
- * clearly better on photos it never trained on - one click goes back to Will Pike's.
+ * The stamp finder (step 3 of Settings > Teaching): the model that says where on a whole photo the date stamp is. The one
+ * built into the program is Will Pike's and is always the default. This card teaches a copy of it on your own confirmed
+ * photos (the work is done by a Python program on this PC, started and watched from here), keeps what comes out, and only
+ * switches to it when it is clearly better on photos it never trained on - one click goes back to Will Pike's.
  */
 export class FinderCard extends LitElement {
   static properties = {
@@ -261,15 +261,15 @@ export class FinderCard extends LitElement {
   render() {
     const s = this.status;
     if (!s) {
-      return html`<div class="card"><h2 class="title-large">Stamp finder</h2><div class="body-medium muted">Loading\u2026</div></div>`;
+      return html`<div class="card"><h2 class="title-large">3 \u00b7 Teach the stamp finder</h2><div class="body-medium muted">Loading\u2026</div></div>`;
     }
     const running = s.running || this.progress !== null;
     return html`<div class="card">
-      <h2 class="title-large">Stamp finder</h2>
+      <h2 class="title-large">3 \u00b7 Teach the stamp finder</h2>
       <div class="body-medium muted">
-        The finder says where on a whole photo the date stamp is. The one built into the program is ${s.builtInName.replace(" (built into the program)", "")}, and it is
-        always the default. You can teach a copy of it on your own confirmed photos: it is tested on photos it never saw, and it only takes over if it is
-        clearly better - one click goes back. If yours ever fails on a photo, the built-in one reads that photo instead.
+        The finder is the part of Emberstamp that locates the date stamp on a whole photo, before the reader reads it. The one built into the program is
+        ${s.builtInName.replace(" (built into the program)", "")}, and it is always the default. You can teach a copy of it on your own confirmed photos: it is tested on
+        photos it never saw, and it only takes over if it is clearly better - one click goes back. If yours ever fails on a photo, the built-in one reads that photo instead.
       </div>
       <div class="stack">
         ${this.renderInUse(s)}
@@ -305,7 +305,8 @@ export class FinderCard extends LitElement {
         <div class="body-medium muted">
           ${c.train} to practise on, ${c.held} kept aside to test with. What helps most is a box you draw yourself (in Review press <b>M</b> and drag a box
           round the stamp) on a photo the app got wrong: it is used even if you then had to type the date. A stamp the app found on its own is only used when
-          it read the date you confirmed. Boxes are saved from the moment the saving switch is on: photos confirmed before that have none.
+          it read the date you confirmed. Boxes are saved from the moment \u201cKeep a picture of every stamp I confirm\u201d is on (step 1): photos confirmed before
+          that have none, and \u201cAdd the dates I already confirmed\u201d fills in the ones that are still open.
         </div>
         ${s.canContinue
           ? html`<div class="opt">
