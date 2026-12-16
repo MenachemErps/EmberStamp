@@ -266,5 +266,5 @@ jobs:
           body: |
             Built from ${{ github.sha }} after the engine tests passed.
 
-            * **Emberstamp_…_x64-setup.exe** - installs for your user (no admin).
+            * **Emberstamp_…_x64-setup.exe** - installs for your user (no admin needed).
             * **Emberstamp-portable.exe** - runs without installing (uses the WebView2 runtime that Windows 10/11 already have).
