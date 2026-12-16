@@ -1,0 +1,59 @@
+# TEMPORARY. Lists the licence of every library the program uses and posts the result as a comment on the pull request.
+# It exists only on a branch that is never merged.
+name: Licence audit
+
+on:
+  pull_request:
+    paths: [".github/workflows/licence-audit.yml"]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  audit:
+    name: List the licences
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Rust crates
+        run: |
+          cargo install cargo-license --locked
+          cargo license --tsv --avoid-dev-deps --manifest-path app/src-tauri/Cargo.toml > rust-app.tsv 2> rust-app.err || true
+          cargo license --tsv --avoid-dev-deps --manifest-path crates/ember-core/Cargo.toml > rust-core.tsv 2> rust-core.err || true
+          cat rust-app.tsv rust-core.tsv | sort -u > rust-all.tsv
+          wc -l rust-all.tsv rust-app.err rust-core.err
+      - name: npm packages
+        working-directory: app
+        run: |
+          npm install --no-audit --no-fund > ../npm-install.log 2>&1 || true
+          npx --yes license-checker@25 --production --csv > ../js.csv 2> ../js.err || true
+          wc -l ../js.csv ../js.err
+      - name: Write and post the summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "### Licences of the Rust crates the program uses (count per licence)"
+            echo '```'
+            tail -n +2 rust-all.tsv | cut -f5 | sort | uniq -c | sort -rn | head -n 40
+            echo '```'
+            echo "### Any Rust crate whose licence is NOT plainly permissive (GPL, LGPL, MPL, SSPL, unknown, ...)"
+            echo '```'
+            tail -n +2 rust-all.tsv | cut -f1,2,5 | grep -i -E 'GPL|MPL|SSPL|BUSL|Unknown|proprietary|CC-BY|Unlicense|EPL|CDDL|OFL|Zlib|ISC|BSL' | head -n 80 || true
+            echo '```'
+            echo "### Licences of the npm packages (production, count per licence)"
+            echo '```'
+            tail -n +2 js.csv | sed -E 's/"//g' | awk -F',' '{print $2}' | sort | uniq -c | sort -rn | head -n 30
+            echo '```'
+            echo "### npm packages whose licence is not plainly permissive"
+            echo '```'
+            tail -n +2 js.csv | sed -E 's/"//g' | awk -F',' '{print $1" -> "$2}' | grep -i -E 'GPL|MPL|SSPL|UNKNOWN|UNLICENSED|CC-BY|EPL|CDDL' | head -n 40 || true
+            echo '```'
+            echo "Errors (first lines): $(head -c 400 rust-app.err | tr '\n' ' ') | $(head -c 300 js.err | tr '\n' ' ')"
+          } > comment.md
+          gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --body-file comment.md
