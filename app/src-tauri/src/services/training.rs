@@ -9,6 +9,8 @@
 //!
 //! A label is only trusted when it is safe to:
 //! * the reader read this stamp as the date you confirmed -> its own reading is the label (`how=read`);
+//! * the same, in a box you drew yourself -> the label is the same, but `how=marked`: the reader in the app
+//!   gives those the most weight, because you pointed at the stamp yourself;
 //! * the same, but the box it cut is far taller or shorter than a row of digits, so the crop is probably
 //!   loose -> the reading with a `?` in front (`how=loose`);
 //! * the reading came from a brightened copy of the box (the optional brightened read) and the date you
@@ -290,6 +292,9 @@ fn label(date: &str, best: &Reading, engine: &EngineOptions, print_long: f32, en
             (format!("? {read}"), "loose")
         } else if enhanced {
             (read, "enhanced")
+        } else if matches!(best.corner, Corner::Custom) {
+            // you drew this box round the stamp yourself
+            (read, "marked")
         } else {
             (read, "read")
         });
@@ -452,6 +457,14 @@ mod tests {
     }
 
     #[test]
+    fn a_box_you_drew_is_labelled_marked() {
+        let r = reading("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom");
+        assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false), Some(("7 15 '98".into(), "marked")));
+        // ...but a different date than you confirmed still needs a look
+        assert_eq!(label("1998-07-16", &r, &engine(), 0.0, false), Some(("? 7 16 '98".into(), "check")));
+    }
+
+    #[test]
     fn a_typed_date_follows_the_stamp_order_and_needs_a_look() {
         let r = reading("'98 7 1", Some("1998-07-01"), Some("YMD"), "bottom-right");
         assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false), Some(("? '98 7 15".into(), "check")));
@@ -470,7 +483,7 @@ mod tests {
         assert_eq!(label("1998-07-15", &m(36, 400, 90, "right-top"), &engine(), 1800.0, false), Some(("7 15 '98".into(), "read")));
         assert_eq!(label("1998-07-15", &m(100, 400, 270, "right-top"), &engine(), 1800.0, false), Some(("? 7 15 '98".into(), "loose")));
         // A box you drew yourself is taken as it is.
-        assert_eq!(label("1998-07-15", &m(400, 100, 0, "custom"), &engine(), 1800.0, false), Some(("7 15 '98".into(), "read")));
+        assert_eq!(label("1998-07-15", &m(400, 100, 0, "custom"), &engine(), 1800.0, false), Some(("7 15 '98".into(), "marked")));
         // Unknown print size: nothing to compare with.
         assert_eq!(label("1998-07-15", &m(400, 100, 0, "bottom-right"), &engine(), 0.0, false), Some(("7 15 '98".into(), "read")));
     }
@@ -479,8 +492,8 @@ mod tests {
     fn a_date_read_from_a_brightened_copy_is_labelled_enhanced_and_a_different_one_needs_a_look() {
         let r = reading("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom");
         assert_eq!(label("1998-07-15", &r, &engine(), 1800.0, true), Some(("7 15 '98".into(), "enhanced")));
-        // The same reading, normally read: how=read.
-        assert_eq!(label("1998-07-15", &r, &engine(), 1800.0, false), Some(("7 15 '98".into(), "read")));
+        // The same reading, normally read, in a box you drew: how=marked.
+        assert_eq!(label("1998-07-15", &r, &engine(), 1800.0, false), Some(("7 15 '98".into(), "marked")));
         // You confirmed a different date than the brightened copy read: the existing "check" path (a ?).
         assert_eq!(label("1998-07-16", &r, &engine(), 1800.0, true), Some(("? 7 16 '98".into(), "check")));
     }

@@ -449,10 +449,12 @@ pub fn start(app: &AppHandle, thorough: bool) -> Result<(), String> {
     if let Some(msg) = library::readiness(&counts) {
         return Err(msg);
     }
+    // the same count the card shows, so "new since last time" compares like with like
+    let total_now = counts.usable;
     CANCEL.store(false, Ordering::SeqCst);
     let app2 = app.clone();
     std::thread::spawn(move || {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&app2, dirs, thorough)));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&app2, dirs, thorough, total_now)));
         let fin = match res {
             Ok(f) => f,
             Err(_) => fail("Teaching stopped unexpectedly. Nothing was changed."),
@@ -464,7 +466,7 @@ pub fn start(app: &AppHandle, thorough: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, thorough: bool) -> Finished {
+fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, thorough: bool, total_now: usize) -> Finished {
     let state = app.state::<AppState>();
     let root = learn_root(&state);
     let say = |p: Progress| {
@@ -547,7 +549,7 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, thorough: bool) -> Finished {
         ..Default::default()
     };
     // the run finished, so the next offer counts only what is new from here
-    let _ = registry::set_last_total(&root, ds.usable());
+    let _ = registry::set_last_total(&root, total_now);
     if !outcome.improved {
         fin.reason = "None of the readers it tried got more of the test stamps right than the one you have, so your reader stays as it is. More confirmed stamps, or fixing wrong labels, usually helps.".to_string();
         logger::write(1, &format!("teaching: no improvement ({:.1}% on {held_n} test stamps)", before * 100.0));
