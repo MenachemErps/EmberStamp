@@ -5,7 +5,7 @@
 //!
 //! A box you draw ([`read_marked`]) is treated differently: you have said there *is* a stamp
 //! there, so it is searched much harder - several digit sizes and looser thresholds - and the best
-//! reading is returned even when it is faint.
+//! reading is returned even when faint.
 //!
 //! A stamp is always printed facing outward from the nearest edge of the print (that is how the four
 //! search windows are cut), so that is the only way up anything is read. A box is never turned round
@@ -45,6 +45,8 @@
 //!    when the finder saw no stamp nothing does (it is a safety net against a date read from a pattern);
 //! 7. a reading made from the finder's box is only trusted when the trained reader made it.
 //! Anything less is "check". The log's `verdict` line (Settings > Troubleshooting, Basic) names the rule that failed.
+//! The same sentence is kept for the app whatever the log level ([`diag::set_verdict`], tagged with the reading it is about),
+//! so Review can show it under the stamp without the log being on.
 
 use crate::date_parse;
 use crate::diag;
@@ -647,6 +649,21 @@ fn finish(
     (best, candidates, status)
 }
 
+/// What the app is told about a photo that needs a look: the engine's reason, and which reading it is about. Only a
+/// "check" with a best reading has one; "ok" and "no stamp" need no reason. (The reason can be absent when the best reading
+/// has no date and nothing more specific was said.)
+fn verdict_for(status: Status, why: &Option<String>, best: &Option<Reading>) -> Option<(String, String)> {
+    if status != Status::Check {
+        return None;
+    }
+    let b = best.as_ref()?;
+    let sentence = match why {
+        Some(w) => w.clone(),
+        None => "the best reading has no date".to_string(),
+    };
+    Some((sentence, diag::reading_key(&b.text, b.stamp)))
+}
+
 /// Analyse a decoded scan.
 pub fn analyze_image(img: &RgbImage, opts: &EngineOptions) -> Analysis {
     let start = Instant::now();
@@ -786,6 +803,8 @@ pub fn analyze_image(img: &RgbImage, opts: &EngineOptions) -> Analysis {
     } else {
         status
     };
+    // The same reason, for the app to show in Review (kept whatever the log level; cleared for a photo that is ok).
+    diag::set_verdict(verdict_for(status, &why, &best));
     // The one line that says why a photo is where it is.
     diag::note(diag::BASIC, || match (status, &why) {
         (Status::Ok, _) => "verdict: ok - read with enough confidence, no need to look".to_string(),
@@ -1046,8 +1065,8 @@ mod tests {
         assert_eq!(finish(make(), &opts, FinderState::Found, true).2, Status::Ok);
     }
 
-    /// A reading from the second look has no brightness measure, so it is shown for you to confirm
-    /// and never marked ok by itself, whatever the reader's confidence.
+    /// A reading from the second look has no brightness measure, so it is shown for you to confirm and
+    /// never marked ok by itself, whatever the reader's confidence.
     #[test]
     fn a_reading_from_the_second_look_is_never_ok_on_its_own() {
         let opts = EngineOptions::default();
@@ -1155,5 +1174,21 @@ mod tests {
         let why = finish_why(vec![dateless], &opts, FinderState::Unavailable, true).3.expect("a reason");
         assert!(why.contains("no complete date"), "{why}");
         assert_eq!(finish_why(Vec::new(), &opts, FinderState::Unavailable, true).2, Status::NoStamp);
+    }
+
+    /// What Review is told: only a "check" has a reason, and it says which reading it is about, so the app can refuse to show it
+    /// for a different reading that took the best place later (a remembered spot, the second-chance search).
+    #[test]
+    fn a_check_carries_its_reason_and_which_reading_it_is_about() {
+        let r = reading(Some("1998-07-15"), 0.4);
+        let v = verdict_for(Status::Check, &Some("because".to_string()), &Some(r.clone())).expect("a reason for a check");
+        assert_eq!(v.0, "because");
+        assert_eq!(v.1, diag::reading_key(&r.text, r.stamp));
+        // no reason given, but the photo is check: the best reading has no date
+        assert_eq!(verdict_for(Status::Check, &None, &Some(r.clone())).unwrap().0, "the best reading has no date");
+        // ok and no stamp need none; and with no reading there is nothing to be about
+        assert!(verdict_for(Status::Ok, &None, &Some(r)).is_none());
+        assert!(verdict_for(Status::NoStamp, &None, &None).is_none());
+        assert!(verdict_for(Status::Check, &Some("x".to_string()), &None).is_none());
     }
 }

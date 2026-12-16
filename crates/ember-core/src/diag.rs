@@ -4,6 +4,9 @@
 //! Notes are kept per thread (scans run on several threads at once), so the app calls [`begin`] before
 //! it analyses a photo and [`take`] straight after, on the same thread, and writes the lines to its log.
 //! The level is one setting for the whole process ([`set_level`]).
+//!
+//! One thing is kept whatever the level: the engine's reason a photo is "check" ([`set_verdict`] /
+//! [`take_verdict`]), so Review can show it without the log being on.
 
 use crate::model::{EngineOptions, Rect};
 use std::cell::RefCell;
@@ -20,6 +23,8 @@ static LEVEL: AtomicU8 = AtomicU8::new(OFF);
 
 thread_local! {
     static NOTES: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    /// (the reason, which reading it is about - see [`reading_key`]).
+    static VERDICT: RefCell<Option<(String, String)>> = RefCell::new(None);
 }
 
 /// Set how much is recorded (0 off, 1 basic, 2 detailed).
@@ -36,9 +41,10 @@ pub fn enabled(at: u8) -> bool {
     at > OFF && level() >= at
 }
 
-/// Start a photo: forget this thread's earlier notes.
+/// Start a photo: forget this thread's earlier notes and reason.
 pub fn begin() {
     NOTES.with(|n| n.borrow_mut().clear());
+    VERDICT.with(|v| *v.borrow_mut() = None);
 }
 
 /// Record a note, building its text only if the level wants it.
@@ -52,6 +58,24 @@ pub fn note<F: FnOnce() -> String>(at: u8, text: F) {
 /// This thread's notes since [`begin`], oldest first. They are cleared.
 pub fn take() -> Vec<String> {
     NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+/// Say why the photo just analysed is "check" (`None` when it is not), and which reading the reason is about
+/// (see [`reading_key`]). Kept whatever the log level is. The plain search sets it; a later step that swaps in a
+/// different best reading (a remembered spot, the second-chance search) does not, so the app compares the key with
+/// the reading it ends up with before it trusts the reason.
+pub fn set_verdict(v: Option<(String, String)>) {
+    VERDICT.with(|c| *c.borrow_mut() = v);
+}
+
+/// This thread's reason since [`begin`]; it is cleared.
+pub fn take_verdict() -> Option<(String, String)> {
+    VERDICT.with(|c| c.borrow_mut().take())
+}
+
+/// A short text that tells one reading from another: what it says and where the box is.
+pub fn reading_key(text: &str, stamp: Rect) -> String {
+    format!("{text}|{}", rect_text(stamp))
 }
 
 /// `(x, y) WxH`.
@@ -146,5 +170,30 @@ mod tests {
         assert_eq!(other, vec!["other thread".to_string()]);
         assert_eq!(take(), vec!["basic".to_string()]);
         set_level(OFF);
+    }
+
+    /// The reason is kept whatever the log level is, so this test must NOT touch the level: it is one global setting, and the
+    /// test above sets it and relies on it while tests run side by side (an earlier version of this test reset it and made
+    /// that one fail).
+    #[test]
+    fn the_reason_stays_on_its_thread_and_a_new_photo_forgets_it() {
+        begin();
+        assert!(take_verdict().is_none());
+        let key = reading_key("7 15 '98", Rect::new(1, 2, 3, 4));
+        assert_eq!(key, "7 15 '98|(1, 2) 3x4");
+        set_verdict(Some(("the stamp finder saw no stamp".to_string(), key.clone())));
+        // another thread has its own
+        assert!(std::thread::spawn(take_verdict).join().unwrap().is_none());
+        // a new photo starts clean
+        begin();
+        assert!(take_verdict().is_none());
+        // taken once, then gone
+        set_verdict(Some(("why".to_string(), key.clone())));
+        assert_eq!(take_verdict(), Some(("why".to_string(), key)));
+        assert!(take_verdict().is_none());
+        // setting None clears what an earlier photo left
+        set_verdict(Some(("old".to_string(), "k".to_string())));
+        set_verdict(None);
+        assert!(take_verdict().is_none());
     }
 }
