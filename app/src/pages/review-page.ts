@@ -209,13 +209,22 @@ export class ReviewPage extends LitElement {
     store.select(next.id);
   }
 
-  /** After an action, move on - in "To check" the photo may have left the list, so stay put. */
-  private advance(prevIndex: number) {
+  /** After an action, move on. `prevIndex` is where the photo sat in the list before the action (-1 when it was
+   *  not in this list at all, e.g. its status had changed so it no longer matched the filter) and `fromId` is
+   *  the photo itself. In "To check" a photo may have left the list, so then stay at the same place. */
+  private advance(prevIndex: number, fromId: number) {
     const list = this.list;
     if (!list.length) return;
-    const stillThere = list.some((r) => r.id === store.selectedId);
-    const target = stillThere ? Math.min(list.length - 1, prevIndex + 1) : Math.min(list.length - 1, prevIndex);
-    store.select(list[target].id);
+    let target: number;
+    if (prevIndex >= 0) {
+      const stillThere = list.some((r) => r.id === fromId);
+      target = stillThere ? prevIndex + 1 : prevIndex;
+    } else {
+      // It was not in this list: go to the first listed photo after it, or the last one.
+      const after = list.findIndex((r) => r.id > fromId);
+      target = after >= 0 ? after : list.length - 1;
+    }
+    store.select(list[Math.max(0, Math.min(list.length - 1, target))].id);
   }
 
   private async act(label: string, fn: () => Promise<PhotoRecord>, moveOn = false) {
@@ -228,8 +237,14 @@ export class ReviewPage extends LitElement {
     this.busy = label;
     try {
       const rec = await fn();
-      store.upsert(rec);
-      if (moveOn) this.advance(idx);
+      if (rec && typeof rec.id === "number") {
+        store.upsert(rec);
+      } else {
+        // The app did not send the photo back. Reload the list rather than fail on it, so what is on screen is right.
+        const fresh = await api.getRecords();
+        fresh.forEach((r) => store.upsert(r));
+      }
+      if (moveOn) this.advance(idx, sel.id);
     } catch (e) {
       store.fail(e);
     } finally {
@@ -589,7 +604,7 @@ export class ReviewPage extends LitElement {
     return html`<div class="pane">
       <div class="list-head">
         <div class="title-large">Review</div>
-        <div class="body-medium muted">${store.count("check", "no_stamp", "error")} to check \u00b7 ${store.count("ok", "confirmed")} dated</div>
+        <div class="body-medium muted">${store.count("check", "no_stamp", "error")} to check · ${store.count("ok", "confirmed")} dated</div>
         <md-text-button class="rotate-all" ?disabled=${!!this.busy} @click=${() => this.autoRotateAll()}>
           <md-icon slot="icon">screen_rotation</md-icon>Auto-rotate all
         </md-text-button>
@@ -635,7 +650,7 @@ export class ReviewPage extends LitElement {
             @click=${() => { this.marking = false; store.select(r.id); }}>
             <span class="name title-small">${r.name}</span>
             <status-chip compact .status=${r.status} .source=${r.source}></status-chip>
-            <span class="sub body-small muted">${r.date ? pretty(r.date) : r.suggested ? `${pretty(r.suggested)}?` : r.analysis?.best?.text || "\u2014"}${r.support > 0 && r.status !== "confirmed" ? ` \u00b7 +${r.support}` : ""}</span>
+            <span class="sub body-small muted">${r.date ? pretty(r.date) : r.suggested ? `${pretty(r.suggested)}?` : r.analysis?.best?.text || "\u2014"}${r.support > 0 && r.status !== "confirmed" ? ` · +${r.support}` : ""}</span>
           </button>`,
         )}
         ${list.length === 0 ? html`<div class="body-medium muted" style="padding:16px">Nothing here.</div>` : nothing}
@@ -652,8 +667,8 @@ export class ReviewPage extends LitElement {
         <div class="stage-head">
           <span class="name title-medium" title=${sel.path}>${sel.name}</span>
           <span class="body-small muted">${i >= 0 ? `${i + 1} / ${list.length}` : ""}</span>
-          <md-icon-button title="Previous (\u2191)" @click=${() => this.step(-1)}><md-icon>keyboard_arrow_up</md-icon></md-icon-button>
-          <md-icon-button title="Next (\u2193)" @click=${() => this.step(1)}><md-icon>keyboard_arrow_down</md-icon></md-icon-button>
+          <md-icon-button title="Previous (↑)" @click=${() => this.step(-1)}><md-icon>keyboard_arrow_up</md-icon></md-icon-button>
+          <md-icon-button title="Next (↓)" @click=${() => this.step(1)}><md-icon>keyboard_arrow_down</md-icon></md-icon-button>
         </div>
         <photo-stage .record=${sel} .preview=${this.preview} ?marking=${this.marking}
           @area-selected=${this.onArea}></photo-stage>
@@ -678,7 +693,7 @@ export class ReviewPage extends LitElement {
           <div class="row">
             <status-chip .status=${sel.status} .source=${sel.source}></status-chip>
             <span class="spacer"></span>
-            ${this.busy ? html`<span class="busy body-small muted"><md-circular-progress indeterminate></md-circular-progress>${this.busy}\u2026</span>` : nothing}
+            ${this.busy ? html`<span class="busy body-small muted"><md-circular-progress indeterminate></md-circular-progress>${this.busy}…</span>` : nothing}
           </div>
           <div class="big-date">${pretty(sel.date)}</div>
           ${sel.enhanced && sel.status === "check"
@@ -716,8 +731,8 @@ export class ReviewPage extends LitElement {
         </div>
         <stamp-panel .record=${sel} .views=${this.views} ?loading=${!this.views} @read-corner=${this.onCorner}></stamp-panel>
         <div class="keys">
-          <kbd>Enter</kbd> confirm \u00b7 <kbd>\u2191</kbd><kbd>\u2193</kbd> move \u00b7 <kbd>0-9</kbd> type a date \u00b7 <kbd>Ctrl+B</kbd> same as before \u00b7
-          <kbd>M</kbd> mark \u00b7 <kbd>S</kbd> remember spot \u00b7 <kbd>A</kbd> ask AI \u00b7 <kbd>R</kbd> turn \u00b7 <kbd>O</kbd> auto-rotate \u00b7 <kbd>Del</kbd> no date
+          <kbd>Enter</kbd> confirm · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>0-9</kbd> type a date · <kbd>Ctrl+B</kbd> same as before ·
+          <kbd>M</kbd> mark · <kbd>S</kbd> remember spot · <kbd>A</kbd> ask AI · <kbd>R</kbd> turn · <kbd>O</kbd> auto-rotate · <kbd>Del</kbd> no date
         </div>
       </div>
     </div>`;
