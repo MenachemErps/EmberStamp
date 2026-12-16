@@ -267,7 +267,7 @@ export class FinderCard extends LitElement {
     return html`<div class="card">
       <h2 class="title-large">3 \u00b7 Teach the stamp finder</h2>
       <div class="body-medium muted">
-        The finder is the part of Emberstamp that locates the date stamp on a whole photo, before the reader reads it. The one built into the program is
+        The finder is the part of RetroDate that locates the date stamp on a whole photo, before the reader reads it. The one built into the program is
         ${s.builtInName.replace(" (built into the program)", "")}, and it is always the default. You can teach a copy of it on your own confirmed photos: it is tested on
         photos it never saw, and it only takes over if it is clearly better - one click goes back. If yours ever fails on a photo, the built-in one reads that photo instead.
       </div>
