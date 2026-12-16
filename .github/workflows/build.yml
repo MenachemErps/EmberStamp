@@ -1,14 +1,18 @@
-# Four jobs:
-#   finder  - gets the stamp finder: your own models/finder.onnx when one is committed to the repository (see
-#             docs/FINDER.md), otherwise Will Pike's finder (a YOLO model, AGPL-3.0, see docs/THIRD-PARTY.md) from
-#             Hugging Face, exported to ONNX. Cached; the downloaded one is never committed to the repository.
-#   engine  - fast Linux run of the ember-core tests (the reading logic), with the finder bundled
-#   app     - the Windows program (installer + portable exe), in parallel with engine. It also runs the APP crate's own
-#             tests (informational for now: a failure is posted on the pull request but does not stop the release).
-#             A release build does not compile #[cfg(test)] code, so before this step those tests were never even compiled.
-#             It also keeps the exact library versions the build used (Cargo.lock, app/package-lock.json) as an artifact,
-#             because neither file is committed and so every build otherwise picks the newest versions that fit.
-#   release - only on main, only if all three passed: publishes the exe files as the latest release
+# Five jobs:
+#   finder   - gets the stamp finder: your own models/finder.onnx when one is committed to the repository (see
+#              docs/FINDER.md), otherwise Will Pike's finder (a YOLO model, AGPL-3.0, see docs/THIRD-PARTY.md) from
+#              Hugging Face, exported to ONNX. Cached; the downloaded one is never committed to the repository.
+#   engine   - fast Linux run of the ember-core tests (the reading logic), with the finder bundled
+#   app      - the Windows program (installer + portable exe), in parallel with engine. It also runs the APP crate's own
+#              tests (informational for now: a failure is posted on the pull request but does not stop the release).
+#              A release build does not compile #[cfg(test)] code, so before this step those tests were never even compiled.
+#              It also keeps the exact library versions the build used (Cargo.lock, app/package-lock.json) as an artifact,
+#              because neither file was committed and so every build otherwise picked the newest versions that fit.
+#   release  - only on main, only if all three passed: publishes the exe files as the latest release
+#   lockfiles- only on main, only if all three passed: when the repository has no Cargo.lock / app/package-lock.json yet,
+#              commits the ones that build used, once. After that the builds use exactly those versions. It never changes
+#              a lock file that is already there, it cannot stop a release (it is a separate job), and a commit made with
+#              the workflow's own token does not start another build.
 # Docs-only changes do not trigger a build. On a pull request, a failing job posts its error
 # as a comment so it can be read without opening the logs. If the finder cannot be fetched the
 # engine and app still build (without it) so a pull request can be tried, but nothing is released.
@@ -268,3 +272,38 @@ jobs:
 
             * **Emberstamp_…_x64-setup.exe** - installs for your user (no admin needed).
             * **Emberstamp-portable.exe** - runs without installing (uses the WebView2 runtime that Windows 10/11 already have).
+
+  lockfiles:
+    name: Commit the lock files (once)
+    needs: [finder, engine, app]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the lock files the Windows build used
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: lockfiles
+          path: locks
+      - name: Commit them when the repository has none yet
+        run: |
+          changed=0
+          if [ ! -f Cargo.lock ] && [ -f locks/Cargo.lock ]; then
+            cp locks/Cargo.lock Cargo.lock
+            changed=1
+          fi
+          if [ ! -f app/package-lock.json ] && [ -f locks/app/package-lock.json ]; then
+            cp locks/app/package-lock.json app/package-lock.json
+            changed=1
+          fi
+          if [ "$changed" = "0" ]; then
+            echo "Nothing to commit: the lock files are already in the repository (or the build did not make them)."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock app/package-lock.json
+          git commit -m "Add the lock files the last good build used, so builds use the same library versions every time"
+          git push
