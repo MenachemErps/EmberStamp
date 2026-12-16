@@ -11,7 +11,8 @@ The order of events for one scan:
 3. search the four windows along the print's edges;
 4. ask the stamp finder where on the whole scan the stamp is;
 5. only if nothing confident turned up, read each window the way a click on it reads, then slide stamp-sized boxes along the strips;
-6. decide the verdict, and say why when it is not *Read*.
+6. decide the verdict, and say why when it is not *Read*;
+7. (`boost`) if that still ended with no date it is sure of, look once more for faint rows of dots or dashes - this can only add a *Check*.
 
 ## 1. Find the print (`layout::print_rect`)
 Flatbed scans often show a flat white or black band of scanner bed around the print. Rows and
@@ -104,11 +105,18 @@ A camera prints its date in the same place on every photo. Boxes the user marked
 *spots* (as fractions of the upright print, so they hold whichever way a print was scanned) and read very hard
 first (3, 19 or 51 reads per spot).
 
-## 9. The second look (`engine::analyze_image`)
+## 9. The second look (`engine::analyze_image`) and the last look (`boost`)
 Only when no clean, confident date has turned up: each window is read exactly the way a click on that corner reads
 it (the reader that finds a stamp the first pass misses), then stamp-sized boxes are slid along each strip (never the
 strip as one line: it is about seven times longer than the reader's input is wide). A date from the second look can
 only be *Check*, never *Read*: it has no glow measure.
+
+`boost` wraps the whole search (spots, finder, windows, second look) and a box you draw. When all of that ends with no
+date it is sure of, it looks again with `dots::find_rows`, which proposes rows of dots or dashes from how the ink is
+built rather than how much there is - so a faint dot-matrix stamp, or one beside a red sleeve, is still proposed - and
+has the trained reader read each one. It can only add a *Check*, never a *Read*. The optional brightened read
+(`enhance`, off by default) works the same way: a box nothing could give a date for is read once more from a
+brightened copy, and what it finds always waits for you.
 
 ## 10. Verdict (`engine::finish_why`)
 Candidates are ranked by `has_date * (0.65 confidence + 0.35 strength) - 0.04 * min(penalty, 5) + bonus`
