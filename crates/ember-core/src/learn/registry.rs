@@ -325,7 +325,7 @@ pub fn set_last_total(root: &Path, n: usize) -> Result<(), String> {
 pub fn describe(m: &Meta) -> String {
     let from = if m.parent.is_empty() { "the reader built into the program".to_string() } else { format!("the reader saved as {}", m.parent) };
     format!(
-        "Emberstamp reader, taught inside the app\n\
+        "RetroDate reader, taught inside the app\n\
          taught on {} of your stamps; {} more were kept aside and never trained on\n\
          started from {}\n\
          of the kept-aside stamps, it read {:.1}% exactly right before and {:.1}% after ({} fixed, {} broken)\n\
