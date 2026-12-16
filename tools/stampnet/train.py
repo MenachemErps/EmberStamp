@@ -2,7 +2,8 @@
 
     python tools/stampnet/train.py --out crates/ember-core/assets [--steps 6000] [--minutes 80]
 
-Writes:
+Writes (only when the reader reads at least --min-accuracy of the held-out generated stamps; otherwise nothing is
+written and the script exits with an error):
   stampnet.bin        the weights (batch-norm folded in), read by `stampnet.rs`
   stampnet_check.bin  one input and the exact output it must give, for the Rust parity test
   stampnet.txt        what it was trained on and how well it reads held-out synthetic stamps
@@ -179,6 +180,11 @@ def main():
     net.load_state_dict(best[1])
     net.eval()
     acc = evaluate(net, val)
+    # Decide BEFORE writing anything: a reader that is not good enough must leave no files behind (the build bundles whatever
+    # is in the output folder, so a half-good reader written first and rejected afterwards would still be picked up).
+    if acc < args.min_accuracy:
+        print(f"held-out synthetic accuracy {acc:.3f} is below {args.min_accuracy}: not good enough to ship, nothing was written", file=sys.stderr)
+        sys.exit(1)
     export(net, os.path.join(args.out, "stampnet.bin"))
 
     # Parity sample for the Rust test: a clear stamp, its input and the logits it must give.
@@ -205,9 +211,6 @@ def main():
         f.write("This is accuracy on generated stamps, not on real scans.\n\n")
         f.write("\n".join(log) + "\n")
     print(f"exported; held-out synthetic accuracy {acc:.3f}")
-    if acc < args.min_accuracy:
-        print(f"accuracy below {args.min_accuracy}: not good enough to ship", file=sys.stderr)
-        sys.exit(1)
 
 
 if __name__ == "__main__":
