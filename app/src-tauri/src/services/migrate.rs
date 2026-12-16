@@ -5,14 +5,18 @@
 //! [`adopt_old_data`] copies the old folder across once, the first time the new program starts:
 //! * It is a COPY. The old folder is left exactly as it was, so nothing can be lost (and the old program, if it is still
 //!   installed, keeps working).
-//! * It happens only when the new folder does not exist yet and the old one does.
+//! * It happens only when the new folder holds nothing of its own yet and the old one exists. "Nothing of its own" means the
+//!   folder is missing, or empty, or holds only an empty `logs` folder (all that a first start can leave behind). A folder
+//!   with anything else in it is never touched, so a later start never overwrites what the new program has saved since.
 //! * It is built in a temporary folder next to the new one and renamed into place at the end, so a copy that is interrupted
 //!   leaves no half-filled folder behind (the next start simply tries again).
 //! * Folders called `run` (the finder's training set, rebuilt every time it teaches) are not copied: they can be hundreds of
 //!   megabytes.
-//! * A path INSIDE the old folder that was saved in the settings or in the list of extra labelled folders (the pictures-of-stamps
-//!   folder is saved as a full path) is rewritten to the new folder, so the new program does not keep reaching into the old one.
-//!   Folders you chose yourself somewhere else are not touched.
+//! * A full path INSIDE the old folder that was saved in a text file of the copy (`.json`, `.txt`, `.csv`, `.jsonl` - the
+//!   pictures-of-stamps folder is saved in the settings as a full path, and the taught readers and finders may keep the
+//!   path of their files) is rewritten to the new folder, so the new program does not keep reaching into the old one.
+//!   Weights, pictures and models are binary and are never touched. Folders you chose yourself somewhere else are not
+//!   touched either.
 
 use std::fs;
 use std::io;
@@ -21,8 +25,8 @@ use std::path::Path;
 /// The folder name (the bundle identifier) the program had when it was called Emberstamp.
 pub const OLD_IDENTIFIER: &str = "io.github.tomtechch.emberstamp";
 
-/// Small text files that can hold a full path into the old folder.
-const PATH_FILES: [&str; 2] = ["settings.json", "learn/folders.txt"];
+/// Files that are text and can hold a full path into the old folder.
+const TEXT_EXTENSIONS: [&str; 4] = ["json", "txt", "csv", "jsonl"];
 
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
@@ -43,24 +47,43 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Make the paths in the copied files point at the new folder (`new_name` is the new folder's own name).
-fn point_paths_at(copy: &Path, new_name: &str) {
-    for rel in PATH_FILES {
-        let path = copy.join(rel);
-        let Ok(text) = fs::read_to_string(&path) else { continue };
-        if text.contains(OLD_IDENTIFIER) {
-            let _ = fs::write(&path, text.replace(OLD_IDENTIFIER, new_name));
+/// Make every full path in the text files of `dir` (and of the folders inside it) that pointed into the old folder point at
+/// the new one (`new_name` is the new folder's own name). A file that cannot be read as text is left as it is.
+fn point_paths_at(dir: &Path, new_name: &str) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            point_paths_at(&path, new_name);
+        } else if kind.is_file() {
+            let is_text = path
+                .extension()
+                .map(|e| TEXT_EXTENSIONS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+                .unwrap_or(false);
+            if !is_text {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else { continue };
+            if text.contains(OLD_IDENTIFIER) {
+                let _ = fs::write(&path, text.replace(OLD_IDENTIFIER, new_name));
+            }
         }
     }
 }
 
 /// Copy the old program's data folder to `new_dir` (the new program's config folder) when there is something to copy and
-/// nothing there yet. `Ok(true)` when it copied, `Ok(false)` when there was nothing to do.
+/// nothing of the new program's own there yet. `Ok(true)` when it copied, `Ok(false)` when there was nothing to do.
 pub fn adopt_old_data(new_dir: &Path) -> Result<bool, String> {
+    let (Some(parent), Some(name)) = (new_dir.parent(), new_dir.file_name()) else { return Ok(false) };
+    // A folder with nothing of the program's own in it - none at all, or just an empty `logs` folder, which is all a first
+    // start can leave behind - must not stop the copy, or a start that made it first would leave the user with no settings.
+    // `remove_dir` only ever removes an EMPTY folder, so nothing can be lost here; a folder that holds anything stays.
+    let _ = fs::remove_dir(new_dir.join("logs"));
+    let _ = fs::remove_dir(new_dir);
     if new_dir.exists() {
         return Ok(false);
     }
-    let (Some(parent), Some(name)) = (new_dir.parent(), new_dir.file_name()) else { return Ok(false) };
     let old = parent.join(OLD_IDENTIFIER);
     if !old.is_dir() {
         return Ok(false);
@@ -107,6 +130,11 @@ mod tests {
         fs::write(old.join("settings.json"), &settings).unwrap();
         fs::write(old.join("work.jsonl"), "one line\n").unwrap();
         fs::write(old.join("learn/folders.txt"), format!("C:\\x\\{OLD_IDENTIFIER}\\more\nD:\\mine\n")).unwrap();
+        // a finder's own record, two folders down, that keeps the path of its file; and its weights, which are binary
+        let record = format!("{{\"onnx\":\"C:/x/{OLD_IDENTIFIER}/finder/a.onnx\"}}");
+        fs::write(old.join("finder/a.json"), &record).unwrap();
+        let weights = format!("binary {OLD_IDENTIFIER} binary");
+        fs::write(old.join("finder/a.onnx"), &weights).unwrap();
         fs::write(old.join("teaching/crops/a.png"), "png").unwrap();
         fs::write(old.join("finder/run/dataset/big.jpg"), "jpg").unwrap();
 
@@ -120,9 +148,13 @@ mod tests {
         assert!(!s.contains(OLD_IDENTIFIER) && s.contains(NEW_NAME), "{s}");
         let f = fs::read_to_string(new.join("learn/folders.txt")).unwrap();
         assert!(!f.contains(OLD_IDENTIFIER) && f.contains(NEW_NAME) && f.contains("D:\\mine"), "{f}");
+        let r = fs::read_to_string(new.join("finder/a.json")).unwrap();
+        assert!(!r.contains(OLD_IDENTIFIER) && r.contains(NEW_NAME), "a record in a sub-folder is rewritten too: {r}");
+        assert_eq!(fs::read_to_string(new.join("finder/a.onnx")).unwrap(), weights, "a model file is never touched");
 
         // the old folder is untouched, working folder included
         assert_eq!(fs::read_to_string(old.join("settings.json")).unwrap(), settings);
+        assert_eq!(fs::read_to_string(old.join("finder/a.json")).unwrap(), record);
         assert!(old.join("finder/run/dataset/big.jpg").is_file());
         // no temporary folder is left
         assert!(!root.join(format!("{NEW_NAME}.copying")).exists());
@@ -157,6 +189,44 @@ mod tests {
         assert!(!new.join("stale.txt").exists());
         assert_eq!(fs::read_to_string(new.join("work.jsonl")).unwrap(), "real\n");
         assert!(!stale.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// If something made the new folder before the copy ran, the user must not be left without their settings; but a folder
+    /// that holds anything of its own is never touched.
+    #[test]
+    fn a_new_folder_that_holds_nothing_does_not_stop_the_copy_but_one_with_data_is_left_alone() {
+        let root = temp("empty");
+        let old = root.join(OLD_IDENTIFIER);
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("work.jsonl"), "real\n").unwrap();
+
+        // nothing but an empty `logs` folder: the copy goes ahead
+        let new = root.join(NEW_NAME);
+        fs::create_dir_all(new.join("logs")).unwrap();
+        assert_eq!(adopt_old_data(&new), Ok(true));
+        assert_eq!(fs::read_to_string(new.join("work.jsonl")).unwrap(), "real\n");
+
+        // completely empty: also fine
+        let bare = root.join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        assert_eq!(adopt_old_data(&bare), Ok(true));
+        assert_eq!(fs::read_to_string(bare.join("work.jsonl")).unwrap(), "real\n");
+
+        // a folder with a file of its own is left exactly as it is
+        let mine = root.join("mine");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("settings.json"), "{}").unwrap();
+        assert_eq!(adopt_old_data(&mine), Ok(false));
+        assert_eq!(fs::read_to_string(mine.join("settings.json")).unwrap(), "{}");
+        assert!(!mine.join("work.jsonl").exists());
+
+        // so is one whose `logs` folder holds a log
+        let logged = root.join("logged");
+        fs::create_dir_all(logged.join("logs")).unwrap();
+        fs::write(logged.join("logs/retrodate.log"), "a line\n").unwrap();
+        assert_eq!(adopt_old_data(&logged), Ok(false));
+        assert_eq!(fs::read_to_string(logged.join("logs/retrodate.log")).unwrap(), "a line\n");
         let _ = fs::remove_dir_all(&root);
     }
 }
