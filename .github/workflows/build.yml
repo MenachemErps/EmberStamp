@@ -3,7 +3,9 @@
 #             docs/FINDER.md), otherwise Will Pike's finder (a YOLO model, AGPL-3.0, see docs/THIRD-PARTY.md) from
 #             Hugging Face, exported to ONNX. Cached; the downloaded one is never committed to the repository.
 #   engine  - fast Linux run of the ember-core tests (the reading logic), with the finder bundled
-#   app     - the Windows program (installer + portable exe), in parallel with engine
+#   app     - the Windows program (installer + portable exe), in parallel with engine. It also runs the APP crate's own
+#             tests (informational for now: a failure is posted on the pull request but does not stop the release).
+#             A release build does not compile #[cfg(test)] code, so before this step those tests were never even compiled.
 #   release - only on main, only if all three passed: publishes the exe files as the latest release
 # Docs-only changes do not trigger a build. On a pull request, a failing job posts its error
 # as a comment so it can be read without opening the logs. If the finder cannot be fetched the
@@ -189,6 +191,34 @@ jobs:
             echo
             echo '```'
             tail -n 60 tsc.log build.log
+            echo '```'
+            echo '</details>'
+          } > comment.md
+          gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --body-file comment.md
+      - name: Run the app's own tests (informational for now)
+        id: apptests
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p emberstamp --release 2>&1 | tee app-tests.log
+      - name: Post the app test result on the pull request
+        if: steps.apptests.outcome == 'failure' && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          touch app-tests.log
+          {
+            echo "### The app's own Rust tests did not pass (informational - the program itself built fine)"
+            echo '```'
+            grep -nE "^(error|warning: unused)|FAILED|panicked|^---- " -A 14 app-tests.log | head -n 250 || true
+            echo '```'
+            echo '<details><summary>Last lines</summary>'
+            echo
+            echo '```'
+            tail -n 80 app-tests.log
             echo '```'
             echo '</details>'
           } > comment.md
