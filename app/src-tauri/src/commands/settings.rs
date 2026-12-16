@@ -103,16 +103,26 @@ pub struct MarksInfo {
     pub dates: usize,
 }
 
+/// Reads marks.jsonl, which grows with every box and date, so it runs off the window's own thread.
 #[tauri::command]
-pub fn marks_info(state: State<'_, AppState>) -> MarksInfo {
-    let (marks, dates) = marks::counts(&state.config_dir);
-    MarksInfo { path: marks::path(&state.config_dir).display().to_string(), marks, dates }
+pub async fn marks_info(app: AppHandle) -> Result<MarksInfo, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let (marks, dates) = marks::counts(&state.config_dir);
+        Ok(MarksInfo { path: marks::path(&state.config_dir).display().to_string(), marks, dates })
+    })
+    .await
 }
 
-/// What is in the training-crops folder (see services/training.rs).
+/// What is in the training-crops folder (see services/training.rs). That folder may be on another PC, so it runs
+/// off the window's own thread.
 #[tauri::command]
-pub fn training_info(state: State<'_, AppState>) -> training::TrainingInfo {
-    training::info(&state)
+pub async fn training_info(app: AppHandle) -> Result<training::TrainingInfo, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        Ok(training::info(&state))
+    })
+    .await
 }
 
 /// Save the crop of every photo confirmed so far.

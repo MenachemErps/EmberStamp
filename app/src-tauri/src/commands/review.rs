@@ -54,6 +54,20 @@ fn corner_label(c: Corner) -> &'static str {
     }
 }
 
+/// You confirmed a date, or chose to leave the photo undated.
+fn is_decided(s: ReviewStatus) -> bool {
+    matches!(s, ReviewStatus::Confirmed | ReviewStatus::Skipped)
+}
+
+/// A reading has just finished. Should it leave the photo exactly as it is?
+/// * A corner you clicked to look at (`explicit` = false) never changes a date you chose.
+/// * A box you drew, or a brightened read you asked for (`explicit` = true), may re-read a photo you had already decided -
+///   you asked for that - but never overrules a decision you made WHILE it was being read (`at_start` was not decided,
+///   `now` is): the slow answer would otherwise turn your Enter back into "check".
+fn keep_decision(explicit: bool, at_start: ReviewStatus, now: ReviewStatus) -> bool {
+    is_decided(now) && (!explicit || !is_decided(at_start))
+}
+
 /// The whole scan, shrunk for the screen.
 #[tauri::command]
 pub async fn photo_preview(app: AppHandle, id: usize, max_side: Option<u32>) -> Result<Preview, String> {
@@ -126,6 +140,10 @@ pub async fn stamp_views(app: AppHandle, id: usize) -> Result<StampViews, String
 ///
 /// `user_box` is true for a box you drew (not one of the corner windows): it is written to the log and
 /// kept in marks.jsonl as a true answer to "where is the stamp on this print?".
+///
+/// A photo whose date you chose (confirmed, or left undated) keeps it when only a corner is read; a box you drew
+/// re-reads it on purpose. Either way, if you decide while the reading is still running, your decision wins (see
+/// [`keep_decision`]), and the answer is only written if photo number `id` is still the same file.
 fn apply_area_reading(
     app: &AppHandle,
     id: usize,
@@ -135,7 +153,14 @@ fn apply_area_reading(
 ) -> Result<PhotoRecord, String> {
     let state = app.state::<AppState>();
     let settings = state.settings();
+    // The photo as it was when this started: its file, and whether you had already decided about it.
+    let start = state.record(id)?;
     let img = state.image(id)?;
+    // A drag can end outside the photo, or be a stray click: keep the box on the photo and refuse a sliver.
+    let rect = rect.clamp_to(img.width(), img.height());
+    if rect.w < 4 || rect.h < 4 {
+        return Err("That box is too small - drag a box around the whole date.".to_string());
+    }
     let print = layout::print_rect(&img);
     // The way the stamp is printed: facing outward from the nearest edge of the print.
     let turn = rotation.unwrap_or_else(|| ember_core::outward_rotation(print, rect));
@@ -150,9 +175,8 @@ fn apply_area_reading(
         logger::write(1, &notes.join("\n"));
     }
     if user_box {
-        if let Ok(rec) = state.record(id) {
-            marks::record_mark(&state.config_dir, &rec, print, rect, turn, reading.as_ref());
-        }
+        // recorded against the photo this started on, not whatever has that number by now
+        marks::record_mark(&state.config_dir, &start, print, rect, turn, reading.as_ref());
     }
     logger::note(1, || {
         format!(
@@ -183,8 +207,13 @@ fn apply_area_reading(
         });
     }
     let ai_date = ai_reading.as_ref().and_then(|r| r.date.clone());
-    let was_confirmed = state.record(id).map(|r| r.status == ReviewStatus::Confirmed).unwrap_or(false);
-    let rec = state.update_record(id, |r| {
+    let was_confirmed = start.status == ReviewStatus::Confirmed;
+    let mut kept_yours = false;
+    let rec = state.update_record_if(id, &start.path, |r| {
+        if keep_decision(user_box, start.status, r.status) {
+            kept_yours = true;
+            return;
+        }
         if let Some(reading) = &reading {
             if let Some(a) = r.analysis.as_mut() {
                 a.candidates.insert(0, reading.clone());
@@ -209,6 +238,8 @@ fn apply_area_reading(
             r.hinted = false;
             r.swapped = false;
             r.note = None;
+            // A photo that failed to open earlier but could be read now is not an error any more.
+            r.error = None;
         } else if let Some(d) = &ai_date {
             r.date = Some(d.clone());
             r.source = DateSource::Ai;
@@ -217,8 +248,14 @@ fn apply_area_reading(
             r.hinted = false;
             r.swapped = false;
             r.note = None;
+            r.error = None;
         }
     })?;
+    if kept_yours {
+        if let Some(d) = stamp_date.as_ref().or(ai_date.as_ref()) {
+            return Err(format!("That read {d}, but the date you chose for this photo was left as it is."));
+        }
+    }
     // A new reading takes the photo out of "confirmed", so the training crop saved when it was
     // confirmed no longer matches it: take it out again (it is saved afresh when you confirm).
     if was_confirmed && rec.status != ReviewStatus::Confirmed {
@@ -254,7 +291,8 @@ pub async fn read_area(app: AppHandle, id: usize, rect: Rect, rotation: Option<u
     blocking(move || apply_area_reading(&app, id, rect, rotation, true)).await
 }
 
-/// Read one of the search windows on its own (when the reader picked the wrong corner).
+/// Read one of the search windows on its own (when the reader picked the wrong corner). On a photo whose date you
+/// already chose, this only tells you what the corner says: your date is not touched.
 #[tauri::command]
 pub async fn read_corner(app: AppHandle, id: usize, index: usize) -> Result<PhotoRecord, String> {
     blocking(move || {
@@ -316,7 +354,12 @@ pub async fn read_enhanced(app: AppHandle, id: usize, rect: Option<Rect>) -> Res
             )
         });
         let was_confirmed = rec.status == ReviewStatus::Confirmed;
-        let updated = state.update_record(id, |r| {
+        let mut kept_yours = false;
+        let updated = state.update_record_if(id, &rec.path, |r| {
+            if keep_decision(true, rec.status, r.status) {
+                kept_yours = true;
+                return;
+            }
             if let Some(a) = r.analysis.as_mut() {
                 a.candidates.insert(0, reading.clone());
                 a.candidates.truncate(MAX_CANDIDATES);
@@ -330,7 +373,14 @@ pub async fn read_enhanced(app: AppHandle, id: usize, rect: Option<Rect>) -> Res
             r.hinted = false;
             r.swapped = false;
             r.note = None;
+            r.error = None;
         })?;
+        if kept_yours {
+            return Err(format!(
+                "The brightened copy read {}, but you decided about this photo while it was being read, so your choice was kept.",
+                reading.date.as_deref().unwrap_or("a date")
+            ));
+        }
         // The photo is no longer "confirmed", so the crop saved when it was confirmed is taken out again.
         if was_confirmed {
             training::on_date_set(&app, &updated);
@@ -361,14 +411,15 @@ pub async fn ai_read(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
             )
         });
         if let Some(e) = reading.error.clone() {
-            state.update_record(id, move |r| r.ai = Some(reading))?;
+            state.update_record_if(id, &rec.path, move |r| r.ai = Some(reading))?;
             return Err(e);
         }
-        state.update_record(id, |r| {
+        state.update_record_if(id, &rec.path, |r| {
             r.ai = Some(reading);
             // A date you typed or confirmed, or a photo you left undated on purpose, is your decision:
-            // the AI's reading is kept beside it (Review offers it) but does not change it.
-            if matches!(r.status, ReviewStatus::Confirmed | ReviewStatus::Skipped) {
+            // the AI's reading is kept beside it (Review offers it) but does not change it. This is checked now,
+            // after the (slow) answer came back, so an Enter pressed meanwhile counts.
+            if is_decided(r.status) {
                 return;
             }
             r.status = ReviewStatus::Pending;
@@ -384,9 +435,14 @@ fn valid_date(d: &str) -> bool {
     chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()
 }
 
-/// Type a date (or clear it to leave the photo undated).
+/// Type a date (or clear it to leave the photo undated). Saving the training crop, the marks file and the
+/// neighbours' notes take a moment, so it runs off the window's own thread.
 #[tauri::command]
-pub fn set_date(app: AppHandle, id: usize, date: Option<String>) -> Result<PhotoRecord, String> {
+pub async fn set_date(app: AppHandle, id: usize, date: Option<String>) -> Result<PhotoRecord, String> {
+    blocking(move || set_date_now(&app, id, date)).await
+}
+
+fn set_date_now(app: &AppHandle, id: usize, date: Option<String>) -> Result<PhotoRecord, String> {
     let state = app.state::<AppState>();
     let date = date.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
     if let Some(d) = &date {
@@ -414,23 +470,29 @@ pub fn set_date(app: AppHandle, id: usize, date: Option<String>) -> Result<Photo
         r.note = None;
     })?;
     marks::record_date(&state.config_dir, &rec);
-    training::on_date_set(&app, &rec);
+    training::on_date_set(app, &rec);
     logger::note(1, || {
         format!("date on photo #{id} set to {} (status {:?}, source {:?})", rec.date.as_deref().unwrap_or("none"), rec.status, rec.source)
     });
     // Its neighbours' support and suggestions depend on this date now.
-    consensus::refresh(&app);
+    consensus::refresh(app);
     state.record(id)
 }
 
-/// Confirm one photo's date as it stands. Used by [`confirm`] and by [`confirm_agreeing`].
-fn confirm_one(app: &AppHandle, id: usize) -> Result<PhotoRecord, String> {
+/// Confirm one photo's date as it stands. Used by [`confirm`] and by [`confirm_agreeing`]. With `expected_path`, it
+/// only confirms if photo number `id` is still that file (a list of photos made earlier may be out of date).
+fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>) -> Result<PhotoRecord, String> {
     let state = app.state::<AppState>();
     let rec = state.record(id)?;
+    if let Some(p) = expected_path {
+        if rec.path != p {
+            return Err("the photos were replaced".into());
+        }
+    }
     if rec.date.is_none() {
         return Err("there is no date to confirm - type one first".into());
     }
-    let confirmed = state.update_record(id, |r| {
+    let confirmed = state.update_record_if(id, &rec.path, |r| {
         r.status = ReviewStatus::Confirmed;
         r.suggested = None;
     })?;
@@ -440,12 +502,15 @@ fn confirm_one(app: &AppHandle, id: usize) -> Result<PhotoRecord, String> {
     Ok(confirmed)
 }
 
-/// Accept the date as shown.
+/// Accept the date as shown (off the window's own thread, like [`set_date`]).
 #[tauri::command]
-pub fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
-    confirm_one(&app, id)?;
-    consensus::refresh(&app);
-    app.state::<AppState>().record(id)
+pub async fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
+    blocking(move || {
+        confirm_one(&app, id, None)?;
+        consensus::refresh(&app);
+        app.state::<AppState>().record(id)
+    })
+    .await
 }
 
 /// Confirm every photo whose date neighbouring photos back up (see `consensus::eligible_to_confirm`):
@@ -458,17 +523,18 @@ pub async fn confirm_agreeing(app: AppHandle) -> Result<usize, String> {
         if state.scanning.load(Ordering::SeqCst) {
             return Err("wait for the folder to finish reading first".into());
         }
-        let ids: Vec<usize> = state
+        // Each photo is remembered with its file, so one that is not the same photo any more is left alone.
+        let picked: Vec<(usize, String)> = state
             .records
             .lock()
             .map_err(|_| "busy".to_string())?
             .iter()
             .filter(|r| consensus::eligible_to_confirm(r))
-            .map(|r| r.id)
+            .map(|r| (r.id, r.path.clone()))
             .collect();
         let mut n = 0;
-        for id in ids {
-            if confirm_one(&app, id).is_ok() {
+        for (id, path) in picked {
+            if confirm_one(&app, id, Some(path.as_str())).is_ok() {
                 n += 1;
             }
         }
@@ -517,7 +583,8 @@ fn rotate_ai_allowed(settings: &Settings) -> bool {
 }
 
 /// Work out which way up this photo goes. `use_ai` defaults to "if an AI key is set and the setting allows".
-/// The AI's answer is put together with the date stamp (see `orient::reconcile`).
+/// The AI's answer is put together with the date stamp (see `orient::reconcile`). A turn you make yourself WHILE
+/// this is being worked out is kept.
 #[tauri::command]
 pub async fn auto_rotate(app: AppHandle, id: usize, use_ai: Option<bool>) -> Result<PhotoRecord, String> {
     blocking(move || {
@@ -528,7 +595,10 @@ pub async fn auto_rotate(app: AppHandle, id: usize, use_ai: Option<bool>) -> Res
         let use_ai = use_ai.unwrap_or_else(|| rotate_ai_allowed(&settings));
         let d = orient::decide(&rec, &img, use_ai.then_some(&settings.ai))?;
         logger::note(1, || format!("auto-rotate photo #{id}: turn {} by {:?} ({:?})", d.rotation, d.by, d.why));
-        state.update_record(id, |r| {
+        state.update_record_if(id, &rec.path, |r| {
+            if r.rotation_by == RotationSource::Manual && rec.rotation_by != RotationSource::Manual {
+                return;
+            }
             r.rotation = d.rotation;
             r.rotation_by = d.by;
         })
@@ -557,7 +627,8 @@ pub struct RotateSummary {
 }
 
 /// Auto-rotate every photo you have not turned yourself. Each updated photo is also sent as a `scan-item`
-/// event. AI calls stop at the AI call limit (then the stamp decides).
+/// event. AI calls stop at the AI call limit (then the stamp decides). Each answer is only written to the photo it
+/// was worked out for, even if a new folder was read in the meantime.
 #[tauri::command]
 pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<RotateSummary, String> {
     blocking(move || {
@@ -624,7 +695,7 @@ pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<Rot
                 } else {
                     already_right.fetch_add(1, Ordering::SeqCst);
                 }
-                let updated = state.update_record(id, |r| {
+                let updated = state.update_record_if(id, &rec.path, |r| {
                     if r.rotation_by != RotationSource::Manual {
                         r.rotation = d.rotation;
                         r.rotation_by = d.by;
@@ -650,4 +721,34 @@ pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<Rot
         Ok(summary)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ReviewStatus::*;
+
+    #[test]
+    fn a_corner_you_click_never_changes_a_date_you_chose() {
+        for chosen in [Confirmed, Skipped] {
+            assert!(keep_decision(false, chosen, chosen), "{chosen:?}");
+        }
+        for open in [Pending, Ok, Check, NoStamp, Error] {
+            assert!(!keep_decision(false, open, open), "{open:?} may be re-read");
+        }
+    }
+
+    #[test]
+    fn a_box_you_drew_may_re_read_a_chosen_date_but_not_overrule_your_enter_while_it_ran() {
+        // asked on purpose, on a photo already confirmed: it re-reads
+        assert!(!keep_decision(true, Confirmed, Confirmed));
+        assert!(!keep_decision(true, Skipped, Skipped));
+        // the photo was open when the read started and you confirmed while it ran: your decision stays
+        assert!(keep_decision(true, Check, Confirmed));
+        assert!(keep_decision(true, NoStamp, Skipped));
+        // nothing decided at either end: it applies
+        assert!(!keep_decision(true, Check, Check));
+        // the slow answer for a corner is dropped the same way
+        assert!(keep_decision(false, Check, Confirmed));
+    }
 }
