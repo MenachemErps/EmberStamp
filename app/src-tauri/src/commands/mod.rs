@@ -2,6 +2,7 @@
 //! hand the work to `services`; anything slow runs on a blocking worker, never the UI thread.
 
 pub mod export;
+pub mod finder;
 pub mod library;
 pub mod review;
 pub mod settings;
