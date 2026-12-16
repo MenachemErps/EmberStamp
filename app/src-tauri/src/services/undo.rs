@@ -109,10 +109,6 @@ impl Stack {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
 }
 
 static STACK: Mutex<Stack> = Mutex::new(Stack { entries: Vec::new() });
@@ -128,10 +124,10 @@ pub fn new_group() -> u64 {
 }
 
 /// Remember a decision: `before` is how the photo stood, `after` is the photo as the decision left it. A decision that
-/// changed nothing (the same date typed again) is not remembered.
-pub fn record(group: u64, before: Snapshot, after: &PhotoRecord) {
+/// changed nothing (the same date typed again) is not remembered. Returns whether it was.
+pub fn record(group: u64, before: Snapshot, after: &PhotoRecord) -> bool {
     if !changed(&before, after) {
-        return;
+        return false;
     }
     stack().push(Entry {
         group,
@@ -142,6 +138,7 @@ pub fn record(group: u64, before: Snapshot, after: &PhotoRecord) {
         after_date: after.date.clone(),
         after_status: after.status,
     });
+    true
 }
 
 /// Take the most recent action's decisions out of the memory (most recent first).
@@ -271,13 +268,13 @@ mod tests {
             s.push(entry(i as u64, i, ReviewStatus::Confirmed));
         }
         assert_eq!(s.len(), MAX_KEPT);
-        // the oldest 7 were dropped: the newest is still on top, the oldest left is number 7
+        // the oldest 7 were dropped: the newest is still on top
         assert_eq!(s.pop_group()[0].id, MAX_KEPT + 6);
-        let mut rest = Vec::new();
+        let mut rest = 0;
         while !s.pop_group().is_empty() {
-            rest.push(1);
+            rest += 1;
         }
-        assert_eq!(rest.len(), MAX_KEPT - 1);
+        assert_eq!(rest, MAX_KEPT - 1);
     }
 
     #[test]
