@@ -84,10 +84,11 @@ app/src/                      FRONTEND (Lit, no decorators)
   state/store.ts              one small observable store
   theme/                      theme.ts (M3 palette from a seed), shared-styles.ts (layout, typescale), tokens.css
 tools/                        stampnet/ (synth.py, train.py), finder/ (export_finder.py, teach_finder.py), make_icon.py, dev.mjs
-docs/                         ALGORITHM.md, FINDER.md, THIRD-PARTY.md
+docs/                         ALGORITHM.md, FINDER.md, THIRD-PARTY.md (also the licensing page)
 .github/workflows/build.yml          CI: build, test, release, lock files (section 9)
 .github/workflows/train-reader.yml   CI: retrains the base reader and COMMITS it to the branch - read the warning in section 9 first
 .gitignore                           build output, node_modules, generated icons, the downloaded finder (Cargo.lock and package-lock.json are NOT ignored)
+LICENSE                              the GNU AGPL v3 text (section 5: it must be the official text)
 ```
 
 ## 3. What happens when a folder is read
@@ -113,6 +114,7 @@ A `PhotoRecord` is identified by its **index** in `state.records` - and a new fo
 
 ## 5. Decisions and why (so you do not undo them by accident)
 
+* **The licence is AGPL-3.0-or-later** (the owner's choice, December 2026; it was MIT before). Why: the program bundles a finder that is an AGPL-3.0 model, and teaching one uses the AGPL-3.0 `ultralytics` package; Ultralytics states that its licence covers the models trained or fine-tuned with it, so the whole program carries AGPL terms anyway. What it means for you: (a) **a new dependency must be AGPL-compatible** - MIT, BSD, Apache-2.0 and the like are fine; a licence that forbids AGPL (a proprietary one, GPL-2.0-only, a non-commercial or field-of-use clause) is not; say so in the pull request, and look a dependency's licence up rather than assuming; (b) `Cargo.toml` (`workspace.package.license`) says `AGPL-3.0-or-later`, and every crate inherits it; (c) **the `LICENSE` file must be the official AGPL-3.0 text, which the push tool cannot write** - its output rewrites the many web addresses in it - so the owner adds it from GitHub's licence template (Add file > Create new file > `LICENSE` > Choose a license template > GNU Affero General Public License v3.0). Until they do, the file may still hold the old MIT text and disagree with `Cargo.toml`; if you find that, tell the owner rather than writing the text yourself; (d) **outside contributions**: contributors keep their copyright, so a later change of licence or a dual licence would need their agreement - if the owner wants that option, a contributor agreement has to be decided before accepting outside code. `docs/THIRD-PARTY.md` is the licensing page (what people may do, what making models means, the third-party parts); change it with any licence-related change. None of this is legal advice.
 * **The rename (Emberstamp -> RetroDate), and what it deliberately did NOT change.**
   * *Renamed:* the product and window name, the installer and portable file names, the Rust package `retrodate` (`cargo test -p retrodate`), the npm package `retrodate-ui`, the root element `<retro-app>`, the CI artifact (`retrodate-windows`) and release names, the log file (`logs/retrodate.log`), the text in the window, the name sent to OpenRouter (`X-Title`), the marker `.retrodate-output`, the backup folder `.retrodate-backups` and the temporary-file suffix `.retrodate-tmp`.
   * *Kept: the engine crate and its folder, `ember-core` / `crates/ember-core`.* Moving a folder that holds a binary model needs a real `git mv`, which the push tool cannot do; nothing the user sees says `ember-core`. Rename it later with real git (`git mv crates/ember-core crates/retro-core`, then every `ember-core` / `ember_core` in the manifests and `use` lines) only if the owner asks.
@@ -194,6 +196,7 @@ Things that are easy to get wrong:
 
 ## 10. Open work (known, not done)
 
+* **The `LICENSE` file must be replaced by the official AGPL-3.0 text** (section 5): the push tool cannot write it. Until the owner does it from GitHub's template, `LICENSE` may still say MIT while `Cargo.toml` says AGPL-3.0-or-later.
 * **Rename leftovers:** the engine crate and folder still say `ember-core` (needs a real `git mv`; section 5 says how), the GitHub repository is still named EmberStamp until the owner renames it, and a few comments in files that were not otherwise touched may still say Emberstamp. None is user-visible. (A user-visible one was found and fixed: the logo's tooltip.)
 * **The reasons card and the reasons are loosely coupled by sentence text** (section 4): there is no test that fails when `why_not_ok` is reworded. A Rust test that builds each reason and a node check that groups it would tie them together.
 * **A restore for the data backup** (section 5 says why there is none).
@@ -220,7 +223,8 @@ Things that are easy to get wrong:
 4. Did you update this file, the README and the module header if a rule changed?
 5. Did you diff your push against the base (only intended lines)?
 6. Does your branch touch `tools/stampnet/**`? If so, stop and read the warning in section 9.
-7. In the pull request, say plainly: what changed, what you **verified** (and how), what you **did not**, and what the owner should try on a real batch.
+7. Does a new dependency have an AGPL-compatible licence (section 5)?
+8. In the pull request, say plainly: what changed, what you **verified** (and how), what you **did not**, and what the owner should try on a real batch.
 
 ## 12. Glossary
 
