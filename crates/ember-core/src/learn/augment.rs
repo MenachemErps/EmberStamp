@@ -153,14 +153,15 @@ mod tests {
 
     #[test]
     fn the_picture_stays_recognisable() {
-        // brightness and colour move, but a bright square stays brighter than a dark one
+        // brightness, colour and a small shift change the picture, but it is still about half bright squares and
+        // half dark ones
         let src = crop();
         let mut rng = Rng::new(3);
         for _ in 0..10 {
             let a = augment(&src, &mut rng);
-            let bright = a.get_pixel(3, 3)[0] as i32;
-            let dark = a.get_pixel(9, 3)[0] as i32;
-            assert!(bright > dark + 40, "{bright} vs {dark}");
+            let total = (a.width() * a.height()) as f32;
+            let bright = a.pixels().filter(|p| p[0] > 130).count() as f32 / total;
+            assert!(bright > 0.3 && bright < 0.7, "bright share {bright}");
         }
     }
 

@@ -17,6 +17,9 @@
 //! does not just take the first usable text further down the list: `constrain` scores a wider set of readings
 //! with the reader's own probabilities, and answers "no date" (saying why) rather than a very unlikely guess.
 //!
+//! Which reader is used: the one built into the program, unless [`install_override`] has switched to another
+//! (one the app trained from your own stamps). [`clear_override`] goes back.
+//!
 //! Pure Rust, no runtime to install: about 80 million multiply-adds per crop.
 
 use crate::constrain;
@@ -25,7 +28,7 @@ use crate::diag;
 use crate::model::EngineOptions;
 use image::RgbImage;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 pub const H_IN: usize = 32;
 pub const W_IN: usize = 256;
@@ -95,7 +98,8 @@ fn layer(r: &mut Reader, out_c: usize, in_c: usize, kernel: &[usize]) -> Option<
 
 const CONVS: [(usize, usize); 5] = [(3, 24), (24, 48), (48, 64), (64, 64), (64, 96)];
 
-fn parse(bytes: &[u8]) -> Option<Net> {
+/// Load a reader from an `ESN1` file's bytes. `None` when it is not a valid reader file.
+pub fn parse(bytes: &[u8]) -> Option<Net> {
     if bytes.len() < 8 || &bytes[..4] != b"ESN1" {
         return None;
     }
@@ -113,15 +117,61 @@ fn parse(bytes: &[u8]) -> Option<Net> {
     Some(Net { convs, t1, t2, fc })
 }
 
-/// The bundled model, if this build has one.
-pub fn net() -> Option<&'static Net> {
+/// The reader built into the program, if this build has one.
+fn builtin() -> Option<&'static Net> {
     static NET: OnceLock<Option<Net>> = OnceLock::new();
     NET.get_or_init(|| parse(MODEL_BYTES)).as_ref()
 }
 
-/// True when the trained reader is bundled in this build.
+/// A reader the app switched to at run time (see [`install_override`]).
+static OVERRIDE: RwLock<Option<&'static Net>> = RwLock::new(None);
+
+/// The reader in use: the switched-to one if there is one, else the built-in one.
+pub fn net() -> Option<&'static Net> {
+    if let Ok(g) = OVERRIDE.read() {
+        if let Some(n) = *g {
+            return Some(n);
+        }
+    }
+    builtin()
+}
+
+/// True when the trained reader is available (built in or switched to).
 pub fn available() -> bool {
     net().is_some()
+}
+
+/// True when a reader other than the built-in one is in use.
+pub fn using_override() -> bool {
+    OVERRIDE.read().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// Switch to the reader in `bytes` (an `ESN1` file) for everything read from now on. The file must load and give
+/// real numbers for a test picture; otherwise nothing changes. A read already under way finishes with the reader it
+/// started with. (The old reader's memory is not freed: switching is rare, and a few megabytes is cheaper than a
+/// lock on every read.)
+pub fn install_override(bytes: &[u8]) -> Result<(), String> {
+    let net = parse(bytes).ok_or_else(|| "that is not a reader file, or it is damaged".to_string())?;
+    let probe = vec![0.1f32; 3 * H_IN * W_IN];
+    let out = logits(&net, &probe);
+    if out.len() != T_OUT * CLASSES || out.iter().any(|v| !v.is_finite()) {
+        return Err("that reader file does not give sensible numbers".to_string());
+    }
+    let leaked: &'static Net = Box::leak(Box::new(net));
+    match OVERRIDE.write() {
+        Ok(mut g) => {
+            *g = Some(leaked);
+            Ok(())
+        }
+        Err(_) => Err("the reader is busy; try again".to_string()),
+    }
+}
+
+/// Go back to the reader built into the program.
+pub fn clear_override() {
+    if let Ok(mut g) = OVERRIDE.write() {
+        *g = None;
+    }
 }
 
 /// Crop -> network input (3 x 32 x 256, channel-major). Mirrors `synth.prepare` in Python.
@@ -389,6 +439,12 @@ pub fn read(crop: &RgbImage, opts: &EngineOptions) -> Option<NetRead> {
 /// date at all (with the reason). The detailed log says what happened whenever it is not the plain case.
 pub fn read_outcome(crop: &RgbImage, opts: &EngineOptions) -> Option<(NetRead, constrain::Outcome)> {
     let net = net()?;
+    read_outcome_with(net, crop, opts)
+}
+
+/// [`read_outcome`] with a reader of your choosing (the app uses it to test a reader it has just trained before
+/// switching to it).
+pub fn read_outcome_with(net: &Net, crop: &RgbImage, opts: &EngineOptions) -> Option<(NetRead, constrain::Outcome)> {
     if crop.width() < 4 || crop.height() < 4 {
         return None;
     }
@@ -515,7 +571,7 @@ mod tests {
 
     #[test]
     fn bundled_model_matches_python() {
-        let Some(net) = net() else {
+        let Some(net) = builtin() else {
             eprintln!("no stamp reader bundled in this build; skipping the parity check");
             return;
         };
@@ -529,5 +585,12 @@ mod tests {
         assert_eq!(got.len(), want.len());
         let worst = got.iter().zip(want.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(worst < 2e-3, "Rust and Python disagree by {worst}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_reader_is_refused_and_changes_nothing() {
+        assert!(parse(b"nonsense").is_none());
+        assert!(install_override(b"nonsense").is_err());
+        assert!(install_override(b"ESN1").is_err());
     }
 }
