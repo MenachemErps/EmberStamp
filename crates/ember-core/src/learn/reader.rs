@@ -375,7 +375,13 @@ mod tests {
         let bytes = p.to_esn1();
         let back = Params::from_esn1(&bytes).expect("reads back");
         assert_eq!(back.to_esn1(), bytes);
-        assert_eq!(p.count(), 257_037, "the reader has 257,037 numbers");
+        // The reader the engine loads has no batch-norm numbers (they are folded into the convolutions):
+        // 255,933 numbers. The 257,037 in `stampnet.txt` counts the training copy, whose batch norms add
+        // 2 x 552 = 1,104 (a scale and a shift for each of the 552 channels they cover).
+        assert_eq!(p.count(), 255_933, "the reader has 255,933 numbers");
+        // A file of that many numbers is exactly the size of the bundled stampnet.bin: 8 bytes of header,
+        // 212 bytes of tensor headers, and 4 bytes for each number.
+        assert_eq!(bytes.len(), 1_023_952, "the file is the size of the bundled reader");
         assert!(Params::from_esn1(&bytes[..bytes.len() - 5]).is_err());
         assert!(Params::from_esn1(b"nope").is_err());
         let mut bad = bytes.clone();
