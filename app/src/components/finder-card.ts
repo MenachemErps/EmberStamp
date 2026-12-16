@@ -31,7 +31,8 @@ function when(secs: number): string {
  * The stamp finder (step 3 of Settings > Teaching): the model that says where on a whole photo the date stamp is. The one
  * built into the program is Will Pike's and is always the default. This card teaches a copy of it on your own confirmed
  * photos (the work is done by a Python program on this PC, started and watched from here), keeps what comes out, and only
- * switches to it when it is clearly better on photos it never trained on - one click goes back to Will Pike's.
+ * switches to it by itself when it is clearly better on photos it never trained on - one click goes back to Will Pike's.
+ * When a new finder is NOT clearly better the card says which rule it failed and offers Use it anyway.
  */
 export class FinderCard extends LitElement {
   static properties = {
@@ -182,6 +183,33 @@ export class FinderCard extends LitElement {
     }
   }
 
+  /**
+   * Use it anyway: the new finder was not clearly better, but you want to try it. It is saved with your other finders and
+   * switched on; the finder that was in use stays saved, and the button Go back to Will Pike's finder (or Use this one on
+   * the older one) undoes it.
+   */
+  private async keepAnyway() {
+    if (this.busy) return;
+    this.busy = "Switching";
+    this.note = null;
+    this.sure = null;
+    try {
+      await finderApi.keepAnyway();
+      // the app forgot the result when it saved the finder
+      this.result = null;
+      this.note = {
+        text: "The new finder is saved and in use. If it does worse on your photos, \u201cGo back to Will Pike's finder\u201d below undoes it.",
+        error: false,
+      };
+      store.toast("Now using the finder you just taught.");
+      await this.refresh();
+    } catch (e) {
+      this.note = { text: errorText(e), error: true };
+    } finally {
+      this.busy = null;
+    }
+  }
+
   /** Delete a saved finder (asks a second time first). */
   private async deleteFinder(id: string) {
     if (this.sure !== `del:${id}`) {
@@ -269,7 +297,8 @@ export class FinderCard extends LitElement {
       <div class="body-medium muted">
         The finder is the part of RetroDate that locates the date stamp on a whole photo, before the reader reads it. The one built into the program is
         ${s.builtInName.replace(" (built into the program)", "")}, and it is always the default. You can teach a copy of it on your own confirmed photos: it is tested on
-        photos it never saw, and it only takes over if it is clearly better - one click goes back. If yours ever fails on a photo, the built-in one reads that photo instead.
+        photos it never saw, and it only takes over by itself if it is clearly better - one click goes back. If it is not clearly better, you are told why and can still choose to use it.
+        If yours ever fails on a photo, the built-in one reads that photo instead.
       </div>
       <div class="stack">
         ${this.renderInUse(s)}
@@ -364,7 +393,11 @@ export class FinderCard extends LitElement {
     if (f.error && !f.improved) {
       return html`<div class="block"><div class="body-large bad">It could not finish</div><div class="body-medium">${f.error}</div><div class="r">${close}</div></div>`;
     }
-    const numbers = `On the ${f.photosHeld} photos kept aside to test with: score ${pct(f.map50Before)} before, ${pct(f.map50After)} now (how well its boxes match yours); stamps found ${pct(f.recallBefore)} before, ${pct(f.recallAfter)} now.`;
+    const wrongBoxes =
+      f.extraBefore > 0 || f.extraAfter > 0
+        ? ` Boxes where there is no stamp: ${f.extraBefore.toFixed(2)} per photo before, ${f.extraAfter.toFixed(2)} now.`
+        : "";
+    const numbers = `On the ${f.photosHeld} photos kept aside to test with: score ${pct(f.map50Before)} before, ${pct(f.map50After)} now (how well its boxes match yours); stamps found ${pct(f.recallBefore)} before, ${pct(f.recallAfter)} now.${wrongBoxes}`;
     const caution = "These photos were never used to teach it or to pick its best round, but with so few of them a small gain can still be luck.";
     if (f.switched) {
       return html`<div class="block">
@@ -390,8 +423,15 @@ export class FinderCard extends LitElement {
       <div class="body-large">${f.error ? "The new finder was not kept" : "No clear improvement this time"}</div>
       <div class="body-medium">${f.error ?? f.reason}</div>
       <div class="body-medium muted">${numbers}</div>
-      <div class="body-small muted">Your finder was not changed.</div>
-      <div class="r">${close}</div>
+      ${f.canKeepAnyway
+        ? html`<div class="body-small muted">You can still try it. It is saved with your other finders and switched on; the finder you have now stays saved, and \u201cGo back to Will Pike's finder\u201d undoes it.</div>`
+        : html`<div class="body-small muted">Your finder was not changed.</div>`}
+      <div class="r">
+        ${f.canKeepAnyway
+          ? html`<md-filled-tonal-button ?disabled=${!!this.busy} @click=${() => void this.keepAnyway()}><md-icon slot="icon">playlist_add_check</md-icon>Use it anyway</md-filled-tonal-button>`
+          : nothing}
+        ${close}
+      </div>
     </div>`;
   }
 
