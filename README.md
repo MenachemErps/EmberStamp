@@ -1,12 +1,12 @@
-# Emberstamp
+# RetroDate
 
 **Reads the orange date stamp burned into old film prints and gives every scan its real date.**
 
-Point it at a folder of scans. It looks where a camera's date back prints the date, reads it, shows you anything it is unsure about, and saves dated copies that your photo library sorts correctly. Your originals are never changed unless you ask - and then a backup is made first.
+RetroDate used to be called Emberstamp. Point it at a folder of scans. It looks where a camera's date back prints the date, reads it, shows you anything it is unsure about, and saves dated copies that your photo library sorts correctly. Your originals are never changed unless you ask - and then a backup is made first.
 
 It is a Windows desktop program: an engine in **Rust**, a **Material 3** interface (Tauri 2 + Lit), two small trained models - a **reader** that reads the digits and a **finder** that says where the stamp is - and a way to **teach both from your own photos** and share what they learned.
 
-**Contents:** [Get it](#get-it-windows) - [Using it](#using-it) - [How a photo gets its date](#how-a-photo-gets-its-date) - [Why a clear stamp can still need a look](#why-a-clear-stamp-can-still-need-a-look) - [The two trained models and how they were trained](#the-two-trained-models-and-how-they-were-trained) - [Teaching it with your own photos](#teaching-it-with-your-own-photos) - [Lots of labelled photos? Train it properly](#lots-of-labelled-photos-train-it-properly) - [Sending your weights back](#sending-your-weights-back) - [Project layout](#project-layout) - [Build it yourself](#build-it-yourself) - [What is and is not tested](#what-is-and-is-not-tested) - [Where your data lives](#where-your-data-lives) - [Known limits](#known-limits) - [Licence](#licence)
+**Contents:** [Get it](#get-it-windows) - [Coming from Emberstamp](#coming-from-emberstamp) - [Using it](#using-it) - [How a photo gets its date](#how-a-photo-gets-its-date) - [Why a clear stamp can still need a look](#why-a-clear-stamp-can-still-need-a-look) - [The two trained models and how they were trained](#the-two-trained-models-and-how-they-were-trained) - [Teaching it with your own photos](#teaching-it-with-your-own-photos) - [Lots of labelled photos? Train it properly](#lots-of-labelled-photos-train-it-properly) - [Sending your weights back](#sending-your-weights-back) - [Project layout](#project-layout) - [Build it yourself](#build-it-yourself) - [What is and is not tested](#what-is-and-is-not-tested) - [Where your data lives](#where-your-data-lives) - [Known limits](#known-limits) - [Licence](#licence)
 
 For people and agents who change the code, read [`AGENTS.md`](AGENTS.md) first: it explains how the app is built, why things are done the way they are, and what to keep in mind.
 
@@ -16,14 +16,24 @@ Open **Releases** and download the newest:
 
 | File | What it is |
 |---|---|
-| `Emberstamp_0.1.0_x64-setup.exe` | Installer for your user account (no admin). |
-| `Emberstamp-portable.exe` | One file, no install. |
+| `RetroDate_0.1.0_x64-setup.exe` | Installer for your user account (no admin). |
+| `RetroDate-portable.exe` | One file, no install. |
 
 A release is made automatically from every push to `main` - but only after the engine tests have passed and the Windows build has succeeded. Windows may warn the first time because the program is not code-signed: **More info -> Run anyway**.
 
+## Coming from Emberstamp
+
+The program was renamed. What that means for you:
+
+* **It installs beside the old Emberstamp**, as a separate program. Nothing of the old one is removed.
+* **Your data comes with you.** The first time RetroDate starts it **copies** the old program's data folder (your settings, the readers and finders you taught, your remembered review work, the pictures of stamps you confirmed) into its own. It is a copy: the old folder is left exactly as it was. It happens once, only when RetroDate has no data of its own yet. A copy that was interrupted leaves nothing half-filled (the next start simply tries again), and the finder's working folder is not copied (it is rebuilt every time). A full path in your settings that pointed into the old folder is rewritten to the new one.
+* **Old backups still count.** A backup that *Change the originals* made in `.emberstamp-backups` is still the first, true original: saving over that photo again does not make a new backup of the already-dated file. New backups go in `.retrodate-backups`.
+* **Old output folders are still skipped.** A folder of dated copies that holds the old `.emberstamp-output` marker is not read again as new photos, just like one with the new `.retrodate-output`.
+* **To switch over safely:** install RetroDate, start it once, look at Settings (your readers and finders, and *Your work*), and only then uninstall Emberstamp - and do not tick "delete app data" while you do, until you have checked.
+
 ## Using it
 
-1. **Scan** - choose the folder (and whether to include sub-folders), press *Start reading*. Photos are read in parallel and appear as each one finishes. A folder that holds dated copies saved by Emberstamp (it contains a small `.emberstamp-output` file) is skipped when you read a folder above it, so copies are never read again as new photos.
+1. **Scan** - choose the folder (and whether to include sub-folders), press *Start reading*. Photos are read in parallel and appear as each one finishes. A folder that holds dated copies saved by RetroDate (it contains a small `.retrodate-output` file; the old `.emberstamp-output` counts too) is skipped when you read a folder above it, so copies are never read again as new photos.
    * **If you have reviewed some of these photos before**, a box appears when the folder has been read: *"You already reviewed some of these photos ... Bring it back?"* - see [Your review work is remembered](#your-review-work-is-remembered).
 2. **Review** - everything marked *Check* or *No stamp* is listed first. For each photo you see the scan with the search windows and the stamp it chose, the stamp **enlarged and upright**, what the reader (and the AI helper, if on) read, and the corners side by side.
    * `Enter` confirm - `Up`/`Down` move - start typing digits to enter a date (`1998-07-15`, `7 15 98`, `'98 7 15`)
@@ -32,13 +42,13 @@ A release is made automatically from every push to `main` - but only after the e
    * click a **corner** to read just that corner (on a photo whose date you already chose this only tells you what it read - your date is kept) - `A` ask the AI helper
    * under the stamp readings, a line says **why the photo is waiting for you** - for example *the reader is only 52% sure of it (60% is needed to skip review)* or *the stamp finder saw no stamp on this photo* (see [Why a clear stamp can still need a look](#why-a-clear-stamp-can-still-need-a-look))
    * there are also buttons to confirm every photo whose date neighbouring photos back up, to read unsure photos again using their neighbours' dates, and to auto-rotate
-3. **Save** - pick an output folder. The date is written into the file (EXIF `DateTimeOriginal`, for JPEG and PNG, without re-compressing the picture) and set as the file's date (noon, one second apart per photo so the scan order is kept). Optional: date-first names, a folder per year. Two photos with the same name never overwrite each other (the second becomes `name_2.jpg`), and a copy is never written over the photo it is a copy of. *Change the originals* keeps each file's name and puts a backup of the first, true original in a `.emberstamp-backups` folder beside the photos before replacing it (the file-name and year-folder choices are greyed out then, because they do nothing).
+3. **Save** - pick an output folder. The date is written into the file (EXIF `DateTimeOriginal`, for JPEG and PNG, without re-compressing the picture) and set as the file's date (noon, one second apart per photo so the scan order is kept). Optional: date-first names, a folder per year. Two photos with the same name never overwrite each other (the second becomes `name_2.jpg`), and a copy is never written over the photo it is a copy of. *Change the originals* keeps each file's name and puts a backup of the first, true original in a `.retrodate-backups` folder beside the photos before replacing it (the file-name and year-folder choices are greyed out then, because they do nothing).
    * A turn you gave a photo is saved so it looks right everywhere: a PNG's picture is turned (lossless), a JPEG gets the EXIF orientation tag (lossless). You can force either way. A photo you did *not* turn keeps the orientation tag it already had.
 4. **Settings** - six sections, with a jump bar at the top: **Reading** (stamp spots, window size, digit size, how sure it must be, date order, year range, the brightened read), **Your work** (remember my review work), **Teaching** (three numbered steps - see below), **AI helper**, **Appearance** (light/dark theme and colour), **Troubleshooting** (the log).
 
 ### Your review work is remembered
 
-The dates you confirm, the photos you leave without a date (`Del`) and the turns you give photos used to live only while the program was open and the folder was not read again. Now Emberstamp **remembers them** and **asks each time**: after a folder is read, if some of its photos have remembered work, a box offers to bring it back (*Bring it back* / *Not now*). Rules:
+The dates you confirm, the photos you leave without a date (`Del`) and the turns you give photos used to live only while the program was open and the folder was not read again. Now RetroDate **remembers them** and **asks each time**: after a folder is read, if some of its photos have remembered work, a box offers to bring it back (*Bring it back* / *Not now*). Rules:
 
 * **Nothing returns without your yes**, and your photo files are never touched.
 * A photo you have **already decided about this time keeps what you decided** - the newer decision wins.
@@ -120,7 +130,7 @@ Settings > Teaching has three steps. Nothing starts without a click, your photos
 
 If you have hundreds or thousands of scans whose dates you know, you can teach a much better reader than a few dozen confirmations would. There are two ways; **both end in the same files**.
 
-**A. Through the app (recommended).** Read your folder in Emberstamp, make sure *Keep a picture of every stamp I confirm* is on, and confirm each photo (`Enter` when it is right; type the date when it is not; `Ctrl+B` for the same date as the one before - a roll is mostly one or two days). Mark the stamp with `M` whenever the program missed or misread it. Then Teach the reader, and Teach the stamp finder. If someone else has already made a folder of crops, **Add a folder of labelled stamps** lets you train on theirs too: it needs a `labels.csv` whose first column is the picture's path (relative to that folder) and second column the stamp as printed, three groups with the apostrophe before the two-digit year (`7 15 '98`, `15 7 '98` or `'98 7 15`). Rows whose text starts with `?` are left out until checked.
+**A. Through the app (recommended).** Read your folder in RetroDate, make sure *Keep a picture of every stamp I confirm* is on, and confirm each photo (`Enter` when it is right; type the date when it is not; `Ctrl+B` for the same date as the one before - a roll is mostly one or two days). Mark the stamp with `M` whenever the program missed or misread it. Then Teach the reader, and Teach the stamp finder. If someone else has already made a folder of crops, **Add a folder of labelled stamps** lets you train on theirs too: it needs a `labels.csv` whose first column is the picture's path (relative to that folder) and second column the stamp as printed, three groups with the apostrophe before the two-digit year (`7 15 '98`, `15 7 '98` or `'98 7 15`). Rows whose text starts with `?` are left out until checked.
 
 **B. On your own computer, from the command line.**
 
@@ -144,7 +154,7 @@ If you trained a reader or finder that does better on your photos, it may do bet
 ## Project layout
 
 ```
-crates/ember-core/        the engine (pure Rust, no UI, no network) + its tests
+crates/ember-core/        the engine (pure Rust, no UI, no network) + its tests. It kept its old name (ember-core) when the app was renamed.
   src/engine.rs           the pipeline and the verdict (read its header first)
   src/layout.rs, stamp_map.rs, line_finder.rs, sevenseg.rs, dots.rs   the older reader: windows, glow score, rows, digits
   src/stampnet.rs         the trained reader (weights in assets/)
@@ -154,9 +164,9 @@ crates/ember-core/        the engine (pure Rust, no UI, no network) + its tests
   src/exif.rs, export.rs  writing the date into copies, backups
   src/learn/              teaching the reader inside the app (data, train, nn, ctc, registry, boxes, ...)
   tests/synthetic_scans.rs  drawn scans in all four orientations
-app/src-tauri/            the desktop backend (Tauri 2)
+app/src-tauri/            the desktop backend (Tauri 2; the Rust package is called retrodate)
   src/commands/           what the window can call - thin
-  src/services/           scanning, AI helper, previews, settings, decisions, neighbours, teaching, saved review work, the log
+  src/services/           scanning, AI helper, previews, settings, decisions, neighbours, teaching, saved review work, the one-time copy of the old Emberstamp data (migrate.rs), the log
   src/state.rs            what the app holds while it runs
 app/src/                  the Material 3 frontend (Lit + Material Web)
   theme/, services/ (api.ts and typed bridges), state/store.ts, components/, pages/
@@ -179,19 +189,19 @@ npm run tauri dev        # run with live reload
 npm run tauri build      # make the installer
 ```
 
-Engine tests: `cargo test -p ember-core --release`. The app crate's own tests: `cargo test -p emberstamp --release` (after `npm run icons` and a build, so the window assets exist). Types of the interface: `npx tsc --noEmit` in `app`.
+Engine tests: `cargo test -p ember-core --release`. The app crate's own tests: `cargo test -p retrodate --release` (after `npm run icons` and a build, so the window assets exist). Types of the interface: `npx tsc --noEmit` in `app`.
 
 **Library versions.** `Cargo.lock` and `app/package-lock.json` pin the exact library versions. They were not in the repository at first, so every build picked the newest versions that fit; now each Windows build saves the ones it used, and after the first green build on `main` a CI job ("Commit the lock files (once)") commits them if they are missing - and never touches them again. To update libraries on purpose, run `cargo update` or `npm update` and commit the result (or delete a lock file and let the next build on `main` make a new one).
 
 ## What is and is not tested
 
 * **Run by CI on every pull request and push to `main`:** the engine tests (`cargo test -p ember-core`): image primitives; print trimming and search windows; the stamp score map; reading drawn seven-segment dates upright and slanted; date parsing (all camera orders, stray/merged groups, impossible dates); EXIF writing for JPEG and PNG; saving copies without touching the original; the trained reader's Rust-versus-Python parity check; and an end-to-end run on drawn scans with distractors in all four orientations, where at least 6 of 8 must be right and **none may be wrong while marked Read**. CI also type-checks the interface (`tsc --noEmit`) and builds the Windows program.
-* **The app crate's tests** (the Rust under `app/src-tauri`: scanning, saving, settings, saved review work, the teaching services, the crops-to-check logic) run as an *informational* CI step: a failure is posted on the pull request but does not block a release yet. (They were not compiled by CI at all until recently, because a release build does not compile test code.)
+* **The app crate's tests** (the Rust under `app/src-tauri`: scanning, saving, settings, saved review work, the teaching services, the crops-to-check logic, the copy of the old Emberstamp data) run as an *informational* CI step: a failure is posted on the pull request but does not block a release yet. (They were not compiled by CI at all until recently, because a release build does not compile test code.)
 * **Not tested yet:** real scans (there are none in the repository - try a batch and report back), real calls to Gemini or OpenRouter (reply handling is unit-tested; requests follow each service's documented format), training the finder end to end on a real PC (the dataset-building and scoring logic is exercised with generated photos; the Ultralytics calls and the ONNX export of a fine-tuned model have not been run), and how the window looks on your screen.
 
 ## Where your data lives
 
-In the program's config folder (`%APPDATA%` on Windows; Settings > Troubleshooting shows the log's path next to it): `settings.json` (an unreadable one is kept as `settings.json.bad-<time>`, never silently replaced), `spots.json` (your remembered stamp spots), `marks.jsonl` (every box you drew and every date you confirmed - only *where on which scan*, no pictures; it is how the program tells a box you drew from one the finder found), `work.jsonl` and `work_mode.txt` (your remembered review work and whether it is on - see above), `learn/` (readers you taught), `finder/` (finders you taught and the script's working files), `teaching/` (the default folder for `labels.csv`, `boxes.csv` and `crops/`), and the log. Beside your photos: `.emberstamp-backups/` (backups made by *change the originals*) and, in an output folder, `.emberstamp-output` (a marker so a later scan of a folder above it skips the copies). Your scans are only ever read, except when you choose *change the originals*.
+In the program's config folder (`%APPDATA%\io.github.menachemerps.retrodate` on Windows; Settings > Troubleshooting shows the log's path next to it): `settings.json` (an unreadable one is kept as `settings.json.bad-<time>`, never silently replaced), `spots.json` (your remembered stamp spots), `marks.jsonl` (every box you drew and every date you confirmed - only *where on which scan*, no pictures; it is how the program tells a box you drew from one the finder found), `work.jsonl` and `work_mode.txt` (your remembered review work and whether it is on - see above), `learn/` (readers you taught), `finder/` (finders you taught and the script's working files), `teaching/` (the default folder for `labels.csv`, `boxes.csv` and `crops/`), and `logs/retrodate.log`. Beside your photos: `.retrodate-backups/` (backups made by *change the originals*; `.emberstamp-backups/` from the older program still counts) and, in an output folder, `.retrodate-output` (a marker so a later scan of a folder above it skips the copies; `.emberstamp-output` still counts). Your scans are only ever read, except when you choose *change the originals*. The old program kept its data in `%APPDATA%\io.github.tomtechch.emberstamp`; RetroDate copies that once (see [Coming from Emberstamp](#coming-from-emberstamp)).
 
 ## Known limits
 
