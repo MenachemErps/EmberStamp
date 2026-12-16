@@ -73,7 +73,9 @@ app/src/                      FRONTEND (Lit, no decorators)
   theme/                      theme.ts (M3 palette from a seed), shared-styles.ts (layout, typescale), tokens.css
 tools/                        stampnet/ (synth.py, train.py), finder/ (export_finder.py, teach_finder.py), make_icon.py, dev.mjs
 docs/                         ALGORITHM.md, FINDER.md, THIRD-PARTY.md
-.github/workflows/build.yml   CI (section 9)
+.github/workflows/build.yml          CI: build, test, release (section 9)
+.github/workflows/train-reader.yml   CI: retrains the base reader and COMMITS it to the branch - read the warning in section 9 first
+.gitignore                           build output, node_modules, generated icons, the downloaded finder (Cargo.lock and package-lock.json are NOT ignored)
 ```
 
 ## 3. What happens when a folder is read
@@ -147,14 +149,17 @@ Gemini or OpenRouter, user-chosen, off by default (`ai.mode` off / when unsure /
 
 ## 9. CI, tests, and the honest limits
 
-`.github/workflows/build.yml`: **finder** (use `models/finder.onnx` if committed, else download Will Pike's and export to ONNX; cached) -> **engine** (Linux: `cargo test -p ember-core --release`) and **app** (Windows: `npm install`, `npx tsc --noEmit`, icons, `tauri build`, then the app crate's own tests as an *informational* step) -> **release** (only on `main`, only if all passed; tag `v0.1.<run>`). Docs-only changes (`*.md`, `docs/`) do not trigger a build on a push to `main`; on a pull request every push re-runs the build (and cancels the one running). On a pull request a failing job posts its error as a comment.
+`.github/workflows/build.yml`: **finder** (use `models/finder.onnx` if committed, else download Will Pike's and export to ONNX; cached) -> **engine** (Linux: `cargo test -p ember-core --release`) and **app** (Windows: `npm install`, `npx tsc --noEmit`, icons, `tauri build`, then the app crate's own tests as an *informational* step, then the exact library versions it used are uploaded as the `lockfiles` artifact) -> **release** (only on `main`, only if all passed; tag `v0.1.<run>`). Docs-only changes (`*.md`, `docs/`) do not trigger a build on a push to `main`; on a pull request every push re-runs the build (and cancels the one running). On a pull request a failing job posts its error as a comment.
+
+**WARNING - `.github/workflows/train-reader.yml` retrains the bundled reader and commits it.** It runs on every push to a branch other than `main` that changes anything under `tools/stampnet/**` (or the workflow file itself), and by hand. It trains the reader **from scratch on generated stamps** (about an hour on CI; no real photos) and **commits the new `stampnet.bin`, `stampnet_check.bin` and `stampnet.txt` onto that branch**, then starts the build there. Merging such a branch replaces the reader bundled in `main` with a synthetic-only one. So: do not touch `tools/stampnet/**` on a branch unless you mean to retrain; never merge a branch that carries a `Stamp reader: trained model` commit unless the owner asked for it; and if a small change there is needed (for example `train.py`), ask the owner how to land it. (`main` is ignored by this workflow, and markdown, `docs/`, `tools/finder/` and the app do not match its filter.) Separately, `train.py` writes its files *before* it compares the accuracy with `--min-accuracy`, so a local run that fails still leaves files in `--out` - delete them. In CI that is harmless: a failed Train step stops the workflow before the commit step.
 
 Things that are easy to get wrong:
 
 * **Until recently, the app crate's `#[cfg(test)]` code was never compiled by CI** (a release build does not build tests). Any app-crate test written before that has never been run. Treat those tests as unverified, and watch the new informational step's comment.
-* **No agent in this environment has a Rust compiler.** Code is written blind and checked by CI. So: keep changes small, reuse existing patterns, check every method name against the file you are calling (`read_rows`, `weight_for` etc. live in `learn/data.rs`), and read the CI comment on the pull request. **A test you write can be the thing that fails** (an exif test wrote to the wrong bytes): check byte offsets and expected values by hand.
-* **The push tool rewrites whole files and mangles literal web addresses** (any scheme-colon-slash-slash-host text becomes a placeholder). Build URLs from parts (`services::ai::endpoint`, `tools/dev.mjs`, the workflow's `TORCH_SCHEME`/`TORCH_HOST`), never put one in a file, and after a push compare the commit's diff against what you meant (only the intended lines should change).
-* **The GitHub connection drops after bursts of calls.** Pace reads and writes, and after a failed push check whether it landed before retrying (a retry can duplicate).
+* **No agent in this environment has a Rust compiler.** Code is written blind and checked by CI. So: keep changes small, reuse existing patterns, check every method name against the file you are calling (`read_rows`, `weight_for` etc. live in `learn/data.rs`), and read the CI comment on the pull request. **A test you write can be the thing that fails** (an exif test wrote to the wrong bytes; a saved-work test counted 304 lines where there were 303): check byte offsets, counts and expected values by hand.
+* **The push tool rewrites whole files and mangles literal web addresses** (any scheme-colon-slash-slash-host text becomes a placeholder). Build URLs from parts (`services::ai::endpoint`, `tools/dev.mjs`, the workflow's `TORCH_SCHEME`/`TORCH_HOST`), never put one in a file, and after a push compare the commit's diff against what you meant (only the intended lines should change; re-sending a whole file can re-escape characters such as the ellipsis, so look for that).
+* **A pull request stacked on another one does not follow it to `main`.** If #B is based on branch A and #A is merged, #B is NOT retargeted automatically: merging #B then goes into the old branch A, and `main` never gets it (this happened). Change #B's base to `main` first, or base work on `main`.
+* **The GitHub connection drops, most likely when it is asked to do too much at once.** GitHub limits bursts as well as totals: about 80 content-creating requests a minute and 100 concurrent requests, and when it pushes back it asks for a wait of at least a minute, longer after each failure. What helps: make **one call at a time** (no parallel batches); keep each push to a few files of modest size; ask for less back (`get_commit` with `detail: stats`, directory listings with `fields`); pause between writes; and after a failure wait a full minute, then two, then four, before retrying. After a failed push, check whether it landed (`list_commits`) before sending it again - a retry can duplicate. The list of tools can also be reset between turns: search for them again before concluding the connector is gone. Never retry a permission error.
 * Python tests: there is no test runner for `tools/`; test the pure functions by importing the module.
 
 ## 10. Open work (known, not done)
@@ -164,7 +169,11 @@ Things that are easy to get wrong:
 * **A race** between starting a save and starting a scan is closed for the common case but not for two clicks in the same instant.
 * **The finder is the main source of misses.** When it sees no stamp, a correctly read stamp is *Check* (rule 6). Teach it from boxes the user drew.
 * **Why a photo needs a check is only in the log.** Showing the `verdict:` sentence under the date in Review needs a new field on `Analysis` and the matching type; it would answer "why is this clear stamp in review?" without opening the log.
-* **Not yet read line by line:** `layout.rs`, `stamp_map.rs`, `line_finder.rs`, `sevenseg.rs`, `dots.rs`, `logger.rs`, most of `learn/`, `review-page.ts` (re-read after the edits), `store.ts`, `types.ts`.
+* **The scanner-bed trim** (`layout::print_rect`) treats any flat, very dark or very bright band along an edge as scanner bed (up to a quarter of each side). A photo with a black or blown-out edge could lose a stamp that sits there. Not changed: the right limit needs real scans to measure.
+* **The older reader's confidence is generous.** A clean row scores 85-100% whatever its digits' individual odds, so a clear stamp that scores low is the trained reader being unsure (it was first trained only on generated stamps). Teaching it from the owner's confirmed photos is the remedy, not a lower slider.
+* **The reader trainer reports its score on the same held-out stamps it used to pick its best round.** That flatters the before/after a little; the gate's margin (clearly more fixed than broken) is what guards against it. A separate tuning split, as the finder has, would fix it properly.
+* **Lock files.** If `Cargo.lock` (repository root) and `app/package-lock.json` are not in the repository, every build picks the newest library versions that fit; each Windows build uploads the exact ones it used as the `lockfiles` artifact - commit them.
+* **Review coverage.** Every file has been read at least once by an agent that could not run anything (some only skimmed), except `crates/ember-core/src/finder.rs`, `learn/mod.rs`, `learn/boxes.rs` and `tools/finder/teach_finder.py`, which this pass did not reach. Read is not the same as run.
 * **Nothing has been tried on real scans by an agent.** Anything about real-world accuracy is unmeasured; the reader's reported accuracy is on generated stamps.
 * The README's "reader was fine-tuned on real stamps" refers to the owner's own runs; the base weights in `assets/` are what they are - check `stampnet.txt` for what the bundled file says about itself.
 
@@ -175,7 +184,8 @@ Things that are easy to get wrong:
 3. Did you add a test next to the code (and one for the failure you fixed), and check its expected values by hand?
 4. Did you update this file, the README and the module header if a rule changed?
 5. Did you diff your push against the base (only intended lines)?
-6. In the pull request, say plainly: what changed, what you **verified** (and how), what you **did not**, and what the owner should try on a real batch.
+6. Does your branch touch `tools/stampnet/**`? If so, stop and read the warning in section 9.
+7. In the pull request, say plainly: what changed, what you **verified** (and how), what you **did not**, and what the owner should try on a real batch.
 
 ## 12. Glossary
 
