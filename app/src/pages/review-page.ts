@@ -265,25 +265,33 @@ export class ReviewPage extends LitElement {
     return this.act("Saving", () => api.confirm(sel.id), true);
   }
 
-  /** The date of the nearest earlier photo in the folder that has one (whatever filter is showing). */
+  /** The date of the nearest earlier photo in the folder that has a date you can lean on: one you confirmed, or one the
+   *  reader was sure of (whatever filter is showing). Only when there is none is the nearest earlier photo with ANY date
+   *  used - an unconfirmed guess - and the message says so, because a wrong guess would otherwise be copied along from
+   *  photo to photo without anyone noticing. */
   private sameAsPrevious() {
     if (this.busy) return;
     const sel = store.selected;
     if (!sel) return;
-    let prev: PhotoRecord | null = null;
-    for (let i = sel.id - 1; i >= 0 && !prev; i--) {
+    let sure: PhotoRecord | null = null;
+    let any: PhotoRecord | null = null;
+    for (let i = sel.id - 1; i >= 0 && !sure; i--) {
       const r = store.records[i];
-      if (r && r.date) prev = r;
+      if (!r || !r.date) continue;
+      if (r.status === "confirmed" || r.status === "ok") sure = r;
+      else if (!any) any = r;
     }
+    const prev = sure ?? any;
     if (!prev?.date) return store.toast("No earlier photo has a date yet");
     const d = prev.date;
     const from = prev.name;
+    const guess = !sure;
     return this.act(
       "Saving",
       async () => {
         const rec = await api.setDate(sel.id, d);
         // It moves straight on, so say what was used - you never see this photo's date otherwise.
-        store.toast(`${sel.name}: ${pretty(d)} (same as ${from})`);
+        store.toast(`${sel.name}: ${pretty(d)} (same as ${from}${guess ? ", which is not confirmed yet" : ""})`);
         return rec;
       },
       true,
@@ -496,6 +504,9 @@ export class ReviewPage extends LitElement {
       return;
     }
     const path = e.composedPath();
+    // The "bring your work back?" box belongs to the whole app: Enter or Space on one of its buttons must press that
+    // button, not confirm the photo on screen.
+    if (path.some((el) => el instanceof HTMLElement && el.tagName === "WORK-OFFER")) return;
     const inField = path.some((el) => el instanceof HTMLElement && (el.tagName === "INPUT" || el.tagName === "MD-OUTLINED-TEXT-FIELD"));
     if (inField) {
       if (e.key === "Enter") {
@@ -724,7 +735,7 @@ export class ReviewPage extends LitElement {
           </md-outlined-text-field>
           <div class="btns">
             <md-filled-button ?disabled=${!!this.busy} @click=${() => this.confirm()}><md-icon slot="icon">check</md-icon>Confirm</md-filled-button>
-            <md-outlined-button ?disabled=${!!this.busy} title="Use the date of the nearest earlier photo that has one (Ctrl+B)"
+            <md-outlined-button ?disabled=${!!this.busy} title="Use the date of the nearest earlier photo whose date is confirmed or was read with confidence (Ctrl+B)"
               @click=${() => this.sameAsPrevious()}><md-icon slot="icon">content_copy</md-icon>Same as before</md-outlined-button>
             <md-text-button ?disabled=${!!this.busy} @click=${() => this.noDate()}>No date</md-text-button>
           </div>
