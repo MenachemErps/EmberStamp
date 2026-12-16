@@ -6,7 +6,7 @@ RetroDate used to be called Emberstamp. Point it at a folder of scans. It looks 
 
 It is a Windows desktop program: an engine in **Rust**, a **Material 3** interface (Tauri 2 + Lit), two small trained models - a **reader** that reads the digits and a **finder** that says where the stamp is - and a way to **teach both from your own photos** and share what they learned.
 
-**Contents:** [Get it](#get-it-windows) - [Coming from Emberstamp](#coming-from-emberstamp) - [Using it](#using-it) - [How a photo gets its date](#how-a-photo-gets-its-date) - [Why a clear stamp can still need a look](#why-a-clear-stamp-can-still-need-a-look) - [The two trained models and how they were trained](#the-two-trained-models-and-how-they-were-trained) - [Teaching it with your own photos](#teaching-it-with-your-own-photos) - [Lots of labelled photos? Train it properly](#lots-of-labelled-photos-train-it-properly) - [Sending your weights back](#sending-your-weights-back) - [Project layout](#project-layout) - [Build it yourself](#build-it-yourself) - [What is and is not tested](#what-is-and-is-not-tested) - [Where your data lives](#where-your-data-lives) - [Known limits](#known-limits) - [Licence](#licence)
+**Contents:** [Get it](#get-it-windows) - [Coming from Emberstamp](#coming-from-emberstamp) - [Using it](#using-it) - [How a photo gets its date](#how-a-photo-gets-its-date) - [Why a clear stamp can still need a look](#why-a-clear-stamp-can-still-need-a-look) - [The two trained models and how they were trained](#the-two-trained-models-and-how-they-were-trained) - [Teaching it with your own photos](#teaching-it-with-your-own-photos) - [Lots of labelled photos? Train it properly](#lots-of-labelled-photos-train-it-properly) - [Sending your weights back](#sending-your-weights-back) - [Project layout](#project-layout) - [Build it yourself](#build-it-yourself) - [What is and is not tested](#what-is-and-is-not-tested) - [Where your data lives](#where-your-data-lives) - [Every setting and its default](#every-setting-and-its-default) - [Troubleshooting and questions](#troubleshooting-and-questions) - [Known limits](#known-limits) - [Working on the code](#working-on-the-code) - [Licence](#licence)
 
 For people and agents who change the code, read [`AGENTS.md`](AGENTS.md) first: it explains how the app is built, why things are done the way they are, and what to keep in mind.
 
@@ -19,7 +19,7 @@ Open **Releases** and download the newest:
 | `RetroDate_0.1.0_x64-setup.exe` | Installer for your user account (no admin). |
 | `RetroDate-portable.exe` | One file, no install. |
 
-A release is made automatically from every push to `main` - but only after the engine tests have passed and the Windows build has succeeded. Windows may warn the first time because the program is not code-signed: **More info -> Run anyway**.
+A release is made automatically from every push to `main` - but only after the engine tests have passed and the Windows build has succeeded. Releases are numbered by the build that made them (`v0.1.98`, say), so the numbers jump. Windows may warn the first time because the program is not code-signed: **More info -> Run anyway** (see [Troubleshooting and questions](#troubleshooting-and-questions) if Windows 11 blocks it outright).
 
 ## Coming from Emberstamp
 
@@ -45,7 +45,7 @@ The program was renamed. What that means for you:
    * there are also buttons to confirm every photo whose date neighbouring photos back up, to read unsure photos again using their neighbours' dates, and to auto-rotate
 3. **Save** - pick an output folder. The date is written into the file (EXIF `DateTimeOriginal`, for JPEG and PNG, without re-compressing the picture) and set as the file's date (noon, one second apart per photo so the scan order is kept). Optional: date-first names, a folder per year. Two photos with the same name never overwrite each other (the second becomes `name_2.jpg`), and a copy is never written over the photo it is a copy of. *Change the originals* keeps each file's name and puts a backup of the first, true original in a `.retrodate-backups` folder beside the photos before replacing it (the file-name and year-folder choices are greyed out then, because they do nothing).
    * A turn you gave a photo is saved so it looks right everywhere: a PNG's picture is turned (lossless), a JPEG gets the EXIF orientation tag (lossless). You can force either way. A photo you did *not* turn keeps the orientation tag it already had.
-4. **Settings** - six sections, with a jump bar at the top: **Reading** (stamp spots, window size, digit size, how sure it must be, date order, year range, the brightened read), **Your work** (remember my review work, and a **Back up** button), **Teaching** (three numbered steps - see below), **AI helper**, **Appearance** (light/dark theme and colour), **Troubleshooting** (the log).
+4. **Settings** - six sections, with a jump bar at the top: **Reading** (stamp spots, window size, digit size, how sure it must be, date order, year range, the brightened read), **Your work** (remember my review work, and a **Back up** button), **Teaching** (three numbered steps - see below), **AI helper**, **Appearance** (light/dark theme and colour), **Troubleshooting** (the log). Every setting and its starting value is in [Every setting and its default](#every-setting-and-its-default).
 
 ### Your review work is remembered
 
@@ -180,6 +180,7 @@ app/src-tauri/            the desktop backend (Tauri 2; the Rust package is call
   src/state.rs            what the app holds while it runs
 app/src/                  the Material 3 frontend (Lit + Material Web)
   theme/, services/ (api.ts and typed bridges, why-summary.ts for the Scan page's reasons card), state/store.ts, components/, pages/
+app/tests/                the test of the reasons card (run with node)
 tools/stampnet/           make the reader (synth.py, train.py)
 tools/finder/             export Will Pike's finder, teach your own (export_finder.py, teach_finder.py)
 tools/make_icon.py        draws the app icon at build time
@@ -199,19 +200,78 @@ npm run tauri dev        # run with live reload
 npm run tauri build      # make the installer
 ```
 
-Engine tests: `cargo test -p ember-core --release`. The app crate's own tests: `cargo test -p retrodate --release` (after `npm run icons` and a build, so the window assets exist). Types of the interface: `npx tsc --noEmit` in `app`.
+Engine tests: `cargo test -p ember-core --release`. The app crate's own tests: `cargo test -p retrodate --release` (after `npm run icons` and a build, so the window assets exist). Types of the interface: `npx tsc --noEmit` in `app`. The reasons-card test: `npm test` in `app` (it runs `node --experimental-strip-types tests/why-summary.test.mts`, so it needs Node 22 or newer).
 
 **Library versions.** `Cargo.lock` and `app/package-lock.json` pin the exact library versions. They were not in the repository at first, so every build picked the newest versions that fit; now each Windows build saves the ones it used, and after the first green build on `main` a CI job ("Commit the lock files (once)") commits them if they are missing - and never touches them again. To update libraries on purpose, run `cargo update` or `npm update` and commit the result (or delete a lock file and let the next build on `main` make a new one).
 
 ## What is and is not tested
 
-* **Run by CI on every pull request and push to `main`:** the engine tests (`cargo test -p ember-core`): image primitives; print trimming and search windows; the stamp score map; reading drawn seven-segment dates upright and slanted; date parsing (all camera orders, stray/merged groups, impossible dates); EXIF writing for JPEG and PNG; saving copies without touching the original; the trained reader's Rust-versus-Python parity check; and an end-to-end run on drawn scans with distractors in all four orientations, where at least 6 of 8 must be right and **none may be wrong while marked Read**. CI also type-checks the interface (`tsc --noEmit`) and builds the Windows program.
+* **Run by CI on every pull request and push to `main`:** the engine tests (`cargo test -p ember-core`): image primitives; print trimming and search windows; the stamp score map; reading drawn seven-segment dates upright and slanted; date parsing (all camera orders, stray/merged groups, impossible dates); EXIF writing for JPEG and PNG; saving copies without touching the original; the trained reader's Rust-versus-Python parity check; and an end-to-end run on drawn scans with distractors in all four orientations, where at least 6 of 8 must be right and **none may be wrong while marked Read**. CI also type-checks the interface (`tsc --noEmit`), runs the test of the Scan page's reasons card (which sorts the engine's sentences into groups), and builds the Windows program.
 * **The app crate's tests** (the Rust under `app/src-tauri`: scanning, saving, settings, saved review work, the teaching services, the crops-to-check logic, the copy of the old Emberstamp data, the data backup, "Use it anyway") run as an *informational* CI step: a failure is posted on the pull request but does not block a release yet. (They were not compiled by CI at all until recently, because a release build does not compile test code.)
 * **Not tested yet:** real scans (there are none in the repository - try a batch and report back), real calls to Gemini or OpenRouter (reply handling is unit-tested; requests follow each service's documented format), training the finder end to end on a real PC (the dataset-building, judging and scoring logic is exercised with generated photos and numbers; the Ultralytics calls and the ONNX export of a fine-tuned model have not been run by whoever wrote the code), and how the window looks on your screen.
 
 ## Where your data lives
 
 In the program's config folder (`%APPDATA%\io.github.menachemerps.retrodate` on Windows; Settings > Troubleshooting shows the log's path next to it): `settings.json` (an unreadable one is kept as `settings.json.bad-<time>`, never silently replaced), `spots.json` (your remembered stamp spots), `marks.jsonl` (every box you drew and every date you confirmed - only *where on which scan*, no pictures; it is how the program tells a box you drew from one the finder found), `work.jsonl` and `work_mode.txt` (your remembered review work and whether it is on - see above), `learn/` (readers you taught), `finder/` (finders you taught and the script's working files), `teaching/` (the default folder for `labels.csv`, `boxes.csv` and `crops/`), and `logs/retrodate.log`. Beside your photos: `.retrodate-backups/` (backups made by *change the originals*; `.emberstamp-backups/` from the older program still counts) and, in an output folder, `.retrodate-output` (a marker so a later scan of a folder above it skips the copies; `.emberstamp-output` still counts). Your scans are only ever read, except when you choose *change the originals*. The old program kept its data in `%APPDATA%\io.github.tomtechch.emberstamp`; RetroDate copies that once (see [Coming from Emberstamp](#coming-from-emberstamp)). To keep a copy of all of it yourself, use *Back up* (see above).
+
+## Every setting and its default
+
+Changes are saved straight away. A value that makes no sense is put right instead of refused (for example a first year after the last year is swapped, and photos per AI request are held between 1 and 30).
+
+| Setting | Where | Starts as |
+|---|---|---|
+| Corner window length | Settings > Reading | 45% of the long side |
+| Corner window depth | Settings > Reading | 16% of the short side |
+| Digit size | Settings > Reading | 2% of the long side |
+| Years the photos can be from | Settings > Reading | 1975 to 2015 (the boxes take 1900 to 2100) |
+| Date order | Settings > Reading | Automatic (US order when month and day could swap); or Month Day Year, Day Month Year, Year Month Day |
+| Sure enough to skip review | Settings > Reading | 60% (the slider runs from 30% to 95%) |
+| Prints are standard 4x6 | Settings > Reading | on |
+| Use my spots / how hard to read a spot | Settings > Reading | My spots first, then everywhere / Hard (about 19 reads) |
+| Try a brightened read when a stamp can't be read | Settings > Reading | off |
+| Neighbouring photos help firm up a date | (on by default; nothing it does confirms a date for you) | on |
+| Include sub-folders | Scan page | off (the last folder you read is remembered) |
+| Remember my review work | Settings > Your work | on, and it asks each time before bringing anything back |
+| Keep a picture of every stamp I confirm | Settings > Teaching, step 1 | off |
+| AI helper: when to ask | Settings > AI helper | Never |
+| AI helper: service and models | Settings > AI helper | Google Gemini (`gemini-flash-latest`); OpenRouter uses `google/gemini-2.5-flash` |
+| AI helper: remember keys on this PC | Settings > AI helper | off (keys stay in memory) |
+| AI helper: most calls per scan | Settings > AI helper | 300 (0 = no limit) |
+| AI helper: photos per request | Settings > AI helper | 12 (between 1 and 30) |
+| AI helper: trust AI-only dates | Settings > AI helper | off |
+| Auto-rotate may show the AI a small copy of the whole photo | Review | on (only when you ask for auto-rotate and a key is set) |
+| Theme and colour | Settings > Appearance | System; orange (`#E8590C`) |
+| Logging | Settings > Troubleshooting | Off (Basic or Detailed when you need to send a log) |
+| Save: change the originals | Save page | off |
+| Save: file names | Save page | keep the scan's name (or date first) |
+| Save: write the date inside the file | Save page | on |
+| Save: set the file's date | Save page | on |
+| Save: a folder per year | Save page | off |
+| Save: saving the turn | Save page | Automatic (a PNG's picture is turned, a JPEG gets the orientation tag) |
+
+## Troubleshooting and questions
+
+**Windows says it "protected your PC", or blocks the installer.** RetroDate is not code-signed, so Windows does not know the publisher. On the warning choose **More info**, then **Run anyway**. On Windows 11 with **Smart App Control** on, Windows asks Microsoft's cloud service about an unfamiliar program, and if it cannot tell and the program is unsigned it is blocked. Your choices are to turn Smart App Control off in Windows Security (App & browser control) - your call, since it lowers protection, and Microsoft says recent Windows updates allow turning it back on without reinstalling Windows - or to wait for a signed build. Signing is not set up yet (`AGENTS.md` has the options).
+
+**A stamp I can read clearly still waits in Review.** Open the photo: the line *Why it is waiting for you* names the rule. The most common are the reader being under 60% sure (teach the reader from your confirmed stamps) and the finder having seen no stamp (teach the finder from boxes you draw with `M`). See [Why a clear stamp can still need a look](#why-a-clear-stamp-can-still-need-a-look). The card on the Scan page counts the reasons for the whole folder.
+
+**Teaching the finder says "No clear improvement" although the score went up.** The card says which rule failed and shows the numbers. A finder that finds many more stamps usually also puts a few boxes where there is no stamp, and the rule allows at most 0.10 more such boxes per photo. If you would still rather use it, press **Use it anyway**: it is saved with your other finders and switched on, and **Go back to Will Pike's finder** undoes it.
+
+**The "finder saw no stamp" reason is on most of my photos.** Teach the finder: in Review press `M` and drag a box round the stamp on photos it missed, then confirm them; about 100 photos with a box are needed (60 to practise on, 20 to test with).
+
+**The month and day are swapped, or the date is a year that does not exist.** Set *Date order* in Settings > Reading, and *Years the photos can be from*. A photo whose order is a guess waits for you instead of being marked Read.
+
+**My prints are not 4x6.** Switch off *Prints are standard 4x6* in Settings > Reading; the whole border is then searched, which is slower.
+
+**Does it upload my photos?** No. Nothing leaves your PC unless you switch the AI helper on. Then only the stamp close-ups (the corner strips when no stamp was found) are sent, several photos to a request. The one exception is auto-rotate, which can send a small copy of the whole photo; Review has the switch to stop that. Your API keys are only saved to disk if you ask.
+
+**I deleted RetroDate's data, or reinstalled Windows.** Everything it keeps is in one folder (see *Where your data lives*). If you used **Back up**, close RetroDate and copy the files from the backup folder into that folder. Without a backup, only the dates you already saved into your photos survive; the readers and finders you taught, your remembered work and your stamp pictures are gone.
+
+**I stopped a scan or a teaching run. Is anything damaged?** No. Stop changes nothing: a stopped teaching run keeps the reader or finder you had, and a stopped scan just leaves the photos it had not read yet.
+
+**Does it run on a Mac or Linux?** Only the Windows program is built and released. The engine tests also run on Linux in CI.
+
+**How do I report a problem?** In Settings > Troubleshooting set Logging to *Basic*, read the folder (or do what went wrong), press *Copy recent log* and paste it into the issue. The log never contains your API keys.
 
 ## Known limits
 
@@ -222,6 +282,12 @@ In the program's config folder (`%APPDATA%\io.github.menachemerps.retrodate` on 
 * The scanner-bed trim treats a very dark or very bright flat band along an edge (up to a quarter of each side) as the scanner bed, so a black or blown-out edge of a photo could cost a stamp that sits there.
 * Remembered review work is matched by the photo's path, size and modified time: a photo you moved, renamed or saved over (for example with *change the originals*) is not matched and is read fresh.
 * A saved copy's file date is set in UTC (noon), not your local time zone. That was a deliberate decision not to change (it needs a build feature for a cosmetic gain).
+
+## Working on the code
+
+Start with [`AGENTS.md`](AGENTS.md). Its "Start here" list is the first ten minutes; section 5 lists the decisions you must not undo, section 9 the traps in the tooling, and sections 13 to 16 say where the project stands, how it got here, how to do the common changes, and give reference tables (all 60 commands the window can call, the events, every setting and its default, and the engine's reasons).
+
+In short: keep changes small and optional (new features are off by default), put a test next to the code, check every push against what you meant, and say plainly in the pull request what you verified and what you did not. A build runs on every pull request; a green build with no failure comment is what "it passed" means. Do not change anything under `tools/stampnet/` on a branch without reading the warning in `AGENTS.md` (it starts a workflow that retrains the bundled reader), and do not edit `LICENSE`.
 
 ## Licence
 

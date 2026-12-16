@@ -4,6 +4,15 @@ Read this whole file before you change anything. It says what RetroDate is, how 
 
 **The program used to be called Emberstamp** (renamed in December 2026). Section 5 says what kept the old name, what still recognises it, and why. Do not "finish the rename" by changing the things listed there without reading it.
 
+## Start here (the first ten minutes)
+
+1. **Find the GitHub tools first, in every turn** (`api_tool_search_tools`: the tool list is reset between turns). The repository is `MenachemErps/RetroDate` (it was `EmberStamp` until 16 December 2026; the old name still redirects).
+2. **Look before you touch:** the open pull requests, the newest release, the last few commits on `main`. Section 13 says what all three looked like when it was written; it will be out of date.
+3. **Read sections 1, 5 and 9** (how the owner works, the decisions you must not undo, the traps in the tools), then the section for the area you are about to change. **Sections 13 to 16 are the handoff detail:** where things stand, how it got here and what went wrong, recipes for the common changes, and reference tables.
+4. **One GitHub call at a time.** Check every push with `get_commit` (`stats`, or `full_patch` when only a few lines should have changed). Open a pull request, read its checks AND its comments, and merge only a green build with no failure comment. A change that touches only `*.md`, `docs/`, `LICENSE` or `NOTICE` starts no build and is merged straight away. Agents have merged their own pull requests this way in this project.
+5. **Do not touch:** `LICENSE` (the push tool rewrites the web addresses in it), anything under `tools/stampnet/**` or `train-reader.yml` (a push to a branch there starts a retrain that commits a synthetic-only reader), `Cargo.lock` (never delete it to regenerate it), the name `ember-core`.
+6. **Say what is true.** Written, pushed, compiled by CI, tests run, tried on real scans and merged are different things. Nothing has been tried on real scans by an agent.
+
 ## 0. The one-paragraph version
 
 RetroDate is a Windows desktop program that reads the orange date stamp on scanned film prints and writes the real date into dated copies. An engine in Rust (`crates/ember-core`) finds the stamp and reads it with two readers (an older seven-segment template reader and a small trained network), a Tauri 2 backend (`app/src-tauri`, the Rust package `retrodate`) runs scans, the AI helper, saving and teaching, and a Material 3 frontend (`app/src`, Lit + Material Web) is the window. The owner reviews every unsure photo by hand, so the program's job is to be **right when it says it is sure, honest when it is not, and never to lose or change a photo or a decision of the owner's**. Two trained models (the **reader** and the **finder**) can be taught from the owner's own confirmed photos inside the app, and the owner's review work is remembered between scans.
@@ -237,3 +246,206 @@ Things that are easy to get wrong:
 * **Window / corner** - one of the strips along a print edge where a stamp can be. **Spot** - a remembered stamp position on the upright print.
 * **Check / Read / Confirmed** - see the README. **Neighbours** - the photos next to one in the list; a roll is mostly shot on a few days.
 * **Mark** - a box the user drew round a stamp (`M`). **Marks file** - `marks.jsonl`. **Saved work / review work** - the user's own decisions (confirmed dates, photos left undated, turns) kept in `work.jsonl`. **Why line** - the sentence under the stamp readings in Review saying which rule keeps a photo waiting for the user. **Reasons card** - the Scan page's count of those reasons for the whole folder. **Use it anyway** - the finder card's button that keeps a finder the run did not find clearly better.
+
+## 13. Where the project stands (written on the evening of 16 December 2026)
+
+This is a snapshot. Look the facts up again (open pull requests, the newest release, the last commits) before relying on any of it.
+
+* **Repository:** `MenachemErps/RetroDate`, default branch `main`. No pull request was open. The newest release was `v0.1.98`, published at 22:52 UTC on 16 December. Release tags are `v0.1.<CI run number>`, so the numbers jump (that day: 0.1.78, 0.1.82, 0.1.83, 0.1.85, 0.1.89, 0.1.91, 0.1.94, 0.1.98). `0.1.78` was the first release named RetroDate; earlier ones are named Emberstamp.
+* **What the program does today** (all merged into `main`):
+  * finds the stamp with four edge windows, the finder and remembered spots, reads it with two readers, and gives each photo a verdict with a reason (sections 4 and 5); Review shows the reason under the stamp (#33) and the Scan page counts the reasons for the whole folder (#43);
+  * saves dated copies, with a backup first when the originals are changed (section 5);
+  * remembers the owner's review work and offers it back (#21);
+  * teaches the reader inside the app and the finder through a Python run; a finder that is not clearly better is explained rule by rule and can be kept with **Use it anyway** (#45);
+  * backs up everything it keeps (#44) and copies the old Emberstamp data once on first start (#36, made robust in #39);
+  * is licensed AGPL-3.0-or-later (#47, plus `LICENSE` and `NOTICE` uploaded by the owner through GitHub);
+  * has its lock files committed by a CI job (#34).
+* **How it was checked:** the rule is to merge only a green build with no failure comment (the finder-model job, the engine tests, and the Windows job with its type check, the reasons-card test and the app crate's own tests, which only speak up when they fail), after reading each diff against what was meant. That is reading and compiling, not running. Pull requests #36 to #51 were each checked that way when they were merged; earlier ones were not re-checked for this snapshot.
+* **What has NOT been checked:** anything on real scans by an agent; how the window looks; the one-time data copy on a real PC; **Use it anyway** on a real finder run; the Ultralytics training and the ONNX export end to end; what Windows SmartScreen says about the installer; whether both installer files are attached to each release (the tools cannot list a release's files).
+* **The one real-photo number so far**, from the owner's own finder run on 30 test photos: the score went from 4% to 65% and stamps found from 3% to 63%, and the run still said "No clear improvement" without saying why. The most likely cause is the rule on boxes where there is no stamp (a finder that finds far more stamps usually also draws some wrong boxes), but the screenshot did not show that number, so it is unconfirmed. #45 makes the card name the rule that failed.
+* **Waiting on the owner:** install the newest release; start it once and look at Settings (the taught readers and finders, and Your work) to confirm the old data was copied; run Teach the stamp finder again and say what the card says; uninstall Emberstamp only after that, without ticking "delete app data"; delete the old branches; decide about signing before sharing the program widely.
+* **Branches:** `main` and 21 older ones from pull requests merged before GitHub began deleting merged branches (`feat/crop-check` to `fix/teach-polish`, plus `check/licences`, a throwaway audit branch whose pull request was closed). The tools cannot delete a branch (section 9). `fix/train-gate-first`, which must never be merged, was already gone at the last look.
+* **Times:** GitHub shows UTC. The owner is in Brooklyn (New York time, five hours behind UTC in December).
+
+## 14. How it got here, and what went wrong on the way
+
+### The pull requests, #12 to #51 (titles checked against GitHub's list; all merged unless it says closed)
+
+| # | What | Worth knowing |
+|---|---|---|
+| 12 | Fixed "cannot read properties of undefined (reading id)" after confirming | |
+| 13 | Finder teaching in the app; the built-in finder stays the default | |
+| 14 | Finder review: export like the build, stale label cache, learning rate, Stop really stops, no overlapping runs, honest wording | |
+| 15 | Finder data: a box you drew counts even when you typed the date; the finder's own boxes are no longer "marked"; an honest score; the run survives leaving Settings | |
+| 16 | Crops that need a quick look: trust a box you drew, check the rest in the app | stacked on #15 |
+| 17 | Audit 1: exports never overwrite the original or each other; reading a folder no longer freezes the window; settings cannot put back an old folder | |
+| 18 | Settings: clear sections, one switch for confirmed stamps, teaching in three numbered steps | |
+| 19 | Audit 2: the settings file is kept safe, slow jobs cannot write onto another photo, a confirmed date is never changed by a corner click or a slow read | |
+| 20, 21 | Saved review work | #20 was stacked on #19 and merged into the leftover branch `fix/audit-2`, not into `main`; #21 landed it for real, with one test count fixed (303 lines, not 304) |
+| 22 | Re-reading a folder no longer keeps last time's records; the Scan page tells the truth about originals | |
+| 23 | Review: Ctrl+B prefers a date you can lean on; keys inside the "bring your work back" box are left to it; the temporary names of `atomic_write` | |
+| 24 | CI: keep the exact library versions each build used (`Cargo.lock` and `package-lock.json`) as a downloadable artifact | |
+| 25 | Saved work: a restored date keeps its source; the Save page greys out the options that do nothing when changing the originals | |
+| 26 | Added a `.gitignore` (there was none) | |
+| 27, 31, 35, 37, 42, 46, 48, 51 | Documentation (ALGORITHM.md, README, AGENTS.md, THIRD-PARTY.md) | |
+| 28 | (closed) `train.py`: a reader that is not good enough leaves no files behind (the accuracy check runs before anything is written) | Not merged on purpose: it is under `tools/stampnet/**` (section 9) |
+| 29 | AGENTS.md: the train-reader warning, how to keep the GitHub connector alive, the stacked-PR trap | A call that reported failure had in fact created a pull request; a retry would have made a duplicate |
+| 30 | The finder run says which device it uses and warns about an NVIDIA card PyTorch cannot use | |
+| 32 | AGENTS.md: the connector advice corrected (waiting does not help), CI is not to be waited for | |
+| 33 | The "why it is waiting for you" line in Review, with the log off too | Its first CI run failed on a test that reset a global log level |
+| 34 | CI: commit `Cargo.lock` and `app/package-lock.json` once, automatically, from the last good `main` build | `Cargo.lock` is in the repository now (it still names the old package, section 5) |
+| 36 | The rename Emberstamp -> RetroDate | Includes `migrate.rs` |
+| 38 | (closed) a throwaway `git grep` for the old name | Found the logo tooltip that still said Emberstamp (fixed in #40) |
+| 39 | The one-time data copy also works when the new folder exists but is empty, and rewrites old paths in every text file | |
+| 40, 41 | The last leftovers of the old name (tooltip, reader-file message, licence line, crate description, `.gitignore`; the notes file of a taught reader) | |
+| 43 | The Scan page's reasons card | |
+| 44 | The Back up button | |
+| 45 | Finder: names the rule that failed, exports anyway, **Use it anyway** | |
+| 47 | AGPL-3.0-or-later | `LICENSE` was uploaded by the owner afterwards |
+| 49 | (closed) a throwaway licence audit | 515 crates, all permissive (section 5) |
+| 50 | Small cleanups: the licence in `app/package.json`, `why` in `types.ts`, the reasons-card test, `NOTICE` no longer starts a build | |
+
+Pull requests below #12 are in GitHub's list.
+
+### Bugs and near-misses worth remembering
+
+* **A stacked pull request merged into the wrong branch** (#20): base work on `main`.
+* **A test changed a global** (the log level) and broke an older test that ran at the same time on another thread (#33).
+* **Tests with wrong expected values:** an EXIF test wrote to the wrong bytes; a saved-work test counted 304 lines where there were 303. Check offsets and counts by hand.
+* **A wrong date marked Read:** the older reader read a stamp as `'00 6 6` from the finder's box and CI run #20 marked it ok. Now only the trained reader's reading from the finder's box can be Read.
+* **A rename that looked finished but was not:** a summary said the window text was done while the logo tooltip still said the old name. It was found only by searching the whole repository for the old name with a throwaway workflow. Say what you checked, not what you believe.
+* **The data copy skipped itself when the new folder already existed** (#39), which would have left the owner with no settings.
+* **A finder that found far more stamps was refused without a reason** (section 13): the user never learned which rule failed. Whenever the program refuses something, say which rule and by how much.
+* **Tool traps:** `push_files` rejected as malformed (before reaching GitHub) when it carried two very large files or many nested quotation marks; two calls in parallel where one needed a branch the other had just made gave a 404; the connection dropped mid-turn until the next message; the sandbox was wiped between turns; downloads from gnu.org were refused; a presented file came back with size 0 once.
+
+## 15. Recipes for the common changes
+
+**Add or change a command the window can call**
+1. Put the work in a function in `app/src-tauri/src/services/`; keep the command in `commands/<area>.rs` thin and run slow work through `commands::blocking`.
+2. A new file needs `pub mod` in `commands/mod.rs` (or `services/mod.rs`).
+3. Register the command in `generate_handler!` in `main.rs` (there are 60; section 16).
+4. Add the call and its types to the bridge (`api.ts`, `finder-api.ts`, `crop-api.ts` or `work-api.ts`): camelCase, one for one with the Rust struct.
+5. Call it from the window; show an error with `errorText` and say what the user can do.
+6. Add a Rust test beside the code and check its expected values by hand.
+7. Update this file (the map in section 2 and the table in section 16) and the README if the user can see it.
+
+**Add a setting**
+1. Add the field with a default to `EngineOptions` (`crates/ember-core/src/model.rs`) or to `Settings` / `AiSettings` (`app/src-tauri/src/services/settings_store.rs`). The structs carry `#[serde(default)]`, and an old `settings.json` without the field must still load: copy one of the tests that prove it.
+2. If some values make no sense, clamp or fix them in `Settings::sanitized`.
+3. Mirror it in `types.ts`, add the control to `settings-page.ts` (or the card it belongs to) with a plain help line.
+4. A new feature is optional and off by default (section 1).
+5. Update the settings table in the README and in section 16.
+
+**Reword an engine reason or add one** (section 4): the sentence in `why_not_ok` / `verdict_for` / `EXTRA_SEARCH_WHY`, the `finish_why` and `order_settled` tests, the README list, the pattern in `why-summary.ts`, and the copy of the sentence in `app/tests/why-summary.test.mts`. Then run the node test (below).
+
+**Change what makes a finder "clearly better"**: the constants at the top of `tools/finder/teach_finder.py` (`BETTER_MAP50`, `RECALL_SLACK`, `EXTRA_SLACK`, `PRECISION_SLACK`) and `judge()` / `verdict_text()`. Both functions need only the standard library (the heavy imports are inside other functions), so import the file in the sandbox and test them on real numbers. The Rust side only reads `result.json` (`better`, `reasons`, `message`, the `before` and `after` numbers). Update the README (Teaching, step 3) and section 5.
+
+**Test the TypeScript and Python pieces in the sandbox**
+* The reasons card: from the `app` folder, `node --experimental-strip-types tests/why-summary.test.mts`. Prove a test can fail by rewording one pattern, run it, then put the pattern back.
+* Type check: copy the file next to a `tsconfig.json` with the app's strict options (`strict`, `noUnusedLocals`, `noImplicitReturns`, `isolatedModules`) and run the `tsc` found among the sandbox's node modules.
+* Python: import the module and call its pure functions.
+* The sandbox is wiped between turns; rebuild any file from the repository.
+
+**Ship a release:** merge to `main`. CI runs the finder job, then the engine tests and the Windows build; when all three pass, the release job publishes `v0.1.<run number>` with the installer and the portable program. A merge that touches only `*.md`, `docs/`, `LICENSE` or `NOTICE` publishes nothing. Check with `list_releases`; `get_release_by_tag` says which commit a release was built from.
+
+**A throwaway search or audit of the whole repository:** the code search of the push tool returns nothing here, so push a workflow file to a branch, with a trigger that fires only on a change to that file, that runs `git grep` or an audit tool and posts the result as a comment on a draft pull request. Never merge it; close the pull request; the owner deletes the branch (a branch that was never merged is not deleted by GitHub). Used twice: the old name, and the dependency licences.
+
+**Change the licence or the third-party notes:** `docs/THIRD-PARTY.md`, `NOTICE`, the README Licence section, `Cargo.toml` and `app/package.json` (`license`). Never `LICENSE` (section 5).
+
+**After the owner renames something on GitHub:** run `search_repositories` for the owner's account to learn the real names (the old name redirects, but use the new one).
+
+**When a GitHub call fails:** do not retry blindly. Look with `list_commits` or `list_pull_requests` whether it landed; make one call at a time; search for the tools again; send big files one at a time with `create_or_update_file`.
+
+## 16. Reference
+
+### The 60 commands the window can call (all registered in `main.rs`)
+
+| Module | Commands |
+|---|---|
+| `settings.rs` | `get_settings`, `save_settings` (keeps the backend's `last_folder`, `recursive` and `engine.spots`, and sanitizes), `test_ai`, `log_info`, `log_tail`, `clear_log`, `open_log_folder`, `marks_info`, `training_info`, `training_save_all` |
+| `crops.rs` | `crops_pending`, `crops_accept`, `crops_remove` (the stamp pictures that need a quick look) |
+| `work.rs` | `work_status`, `work_set_off`, `work_check`, `work_restore`, `work_forget` (saved review work) |
+| `backup.rs` | `backup_data` |
+| `spots.rs` | `remember_spot`, `learn_spots`, `update_spots` |
+| `library.rs` | `start_scan`, `cancel_scan`, `get_records`, `clear_records` |
+| `review.rs` | `photo_preview`, `stamp_views`, `read_area`, `read_corner`, `read_enhanced`, `ai_read`, `set_date`, `confirm`, `confirm_agreeing`, `reread_with_neighbors`, `set_rotation`, `auto_rotate`, `auto_rotate_all` |
+| `export.rs` | `export_photos`, `reveal` |
+| `teach.rs` | `teach_status`, `teach_start`, `teach_stop`, `teach_use`, `teach_delete`, `teach_export`, `teach_keep`, `teach_add_folder`, `teach_remove_folder`, `teach_reread_unsure` |
+| `finder.rs` | `finder_status`, `finder_start`, `finder_stop`, `finder_dismiss`, `finder_use`, `finder_delete`, `finder_import`, `finder_export`, `finder_keep_anyway` |
+
+### Events from Rust to the window
+
+`scan-started`, `scan-item`, `scan-progress`, `scan-finished`; `export-progress`, `export-finished`; `teach-progress`, `teach-finished`; `finder-progress`, `finder-finished`; `training-error`.
+
+### Values you will meet
+
+* **Engine status** (`Status`): `ok`, `check`, `no_stamp`. **A photo's status** (`ReviewStatus`): `pending`, `ok`, `check`, `no_stamp`, `confirmed`, `skipped`, `error`.
+* **Where a date came from** (`DateSource`): `none`, `stamp`, `ai`, `stamp_ai`, `manual`. **Who turned a photo** (`RotationSource`): `none`, `manual`, `stamp`, `ai`.
+* **Corners** (`Corner`): `bottom-right`, `bottom-left`, `top-left`, `top-right` (landscape), `left-bottom`, `left-top`, `right-top`, `right-bottom` (portrait), `custom` (a box the user drew).
+
+### Every setting and its default
+
+| Setting (where in the window) | Default | Field and other values |
+|---|---|---|
+| Corner window length (Reading) | 45% of the long side | `engine.windowLength` 0.45 |
+| Corner window depth | 16% of the short side | `engine.windowDepth` 0.16 |
+| Digit size | 2% of the long side | `engine.digitHeight` 0.02 |
+| Years the photos can be from | 1975 to 2015 | `engine.minYear`, `engine.maxYear` (the window accepts 1900 to 2100; a first year after the last is swapped) |
+| Date order | Automatic (US order on a tie) | `engine.dateOrder` `auto`; `mdy`, `dmy`, `ymd` |
+| Sure enough to skip review | 60% | `engine.acceptConfidence` 0.6 (the slider runs from 30% to 95%) |
+| Prints are standard 4x6 | on | `engine.printLayout` |
+| Use my spots | My spots first, then everywhere | `engine.spotMode` `prefer`; `off`, `only` |
+| How hard to read a spot | Hard (about 19 reads) | `engine.spotEffort` `hard`; `normal` (about 3), `max` (about 51) |
+| Brightened read for faint stamps | off | `engine.enhance` `off`; `fallback` |
+| Neighbouring photos help | on | `neighbors` |
+| Include sub-folders | off | `recursive`; `lastFolder` is remembered |
+| Save: where | no folder chosen | `export.outputDir` |
+| Save: change the originals | off | `export.inPlace` |
+| Save: file names | keep the name | `export.naming` `keep`; `date_prefix` |
+| Save: write the date inside the file | on | `export.writeExif` |
+| Save: set the file's date | on | `export.setFileTime` |
+| Save: a folder per year | off | `export.yearFolders` |
+| Save: saving the turn | Automatic | `export.rotationSave` `auto`; `pixels`, `tag` |
+| AI helper: when to ask | Never | `ai.mode` `off`; `when_unsure`, `always` |
+| AI helper: service | Google Gemini | `ai.provider` `gemini`; `openrouter` |
+| AI helper: models | `gemini-flash-latest`, `google/gemini-2.5-flash` | `ai.geminiModel`, `ai.openrouterModel` (an empty one is put back to the default) |
+| AI helper: keys | none; the environment variables `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) and `OPENROUTER_API_KEY` are used when none is typed | `ai.geminiKey`, `ai.openrouterKey`; kept in memory unless `ai.rememberKeys` (off) |
+| AI helper: most calls per scan | 300 (0 = no limit) | `ai.maxCalls` |
+| AI helper: photos per request | 12 | `ai.batchSize` (clamped to 1-30) |
+| AI helper: trust AI-only dates | off | `ai.trustAi` |
+| AI helper: auto-rotate may show the AI a small copy of the whole photo | on | `ai.rotateWithAi` |
+| Appearance | theme System, colour `#E8590C` | `appearance.theme` `system`; `light`, `dark`; `appearance.seed` (a bad value is put back) |
+| Troubleshooting: logging | Off | `logLevel` `off`; `basic`, `detailed` |
+| Teaching: keep a picture of every stamp I confirm | off | `training.enabled`; `training.folder` (none until chosen) |
+| Your work: remember my review work | on, asks each time | `work_mode.txt` (`off` or `ask`; absent = ask) |
+
+### The engine's reasons (what the Scan page's card sorts)
+
+The sentences come from `engine::why_not_ok`, `engine::verdict_for` and `scanner::EXTRA_SEARCH_WHY`; the card matches the START of each, case-insensitively.
+
+| Group (`why-summary.ts`) | The sentence starts | Usually fixed by |
+|---|---|---|
+| `reader` | the reader is only N% sure of it (M% is needed to skip review) | teaching the reader |
+| `finder-none` | the stamp finder saw no stamp on this photo | teaching the finder from boxes the user drew |
+| `finder-elsewhere` | the stamp finder found a stamp somewhere other than where this was read | looking at which one is the stamp |
+| `order` | the order of the numbers is a guess | the user (day and month could be swapped) |
+| `faint` | the stamp looks much fainter than something else in the same picture | the user |
+| `rival` | another reading in the picture gives a different date that is nearly as good | the user |
+| `no-date` | no complete date could be read from it; the best reading has no date | drawing a box with M |
+| `finder-box` | it was read from the finder's box and the trained reader is not available to confirm it | the trained reader being present |
+| `extra` | it came from an extra search (a remembered spot, the second-chance search, or the brightened read) | nothing: such a date always waits for the user |
+| `other` | anything else, or no reason recorded | opening the photo |
+
+### Keyboard in Review
+
+`Enter` confirm; `Up` / `Down` move; type digits to enter a date (`1998-07-15`, `7 15 98`, `'98 7 15`); `Ctrl+B` the same date as the photo before; `Del` no date; `R` / `Shift+R` turn the photo; `M` mark the stamp (drag a box); `A` ask the AI helper; click a corner to read just that corner.
+
+### CI at a glance
+
+| Job (as GitHub names it) | Runs on | What it does |
+|---|---|---|
+| Stamp finder model | Linux | uses `models/finder.onnx` or downloads and exports Will Pike's; uploads `stamp-finder` (and `finder-export-log`) |
+| Engine tests | Linux | `cargo test -p ember-core --release`; posts a comment on a pull request when it fails |
+| Windows app | Windows | `npm install`, type check, reasons-card test, icons, `tauri build`, the app crate's own tests (informational), uploads `lockfiles` and `retrodate-windows` |
+| Publish release | Linux | only on `main` when all three passed; shows as "skipped" on pull requests, which is normal |
+| Commit the lock files (once) | Linux | only on `main`; does nothing when the lock files exist; also "skipped" on pull requests |
