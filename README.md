@@ -24,6 +24,7 @@ A release is made automatically from every push to `main` - but only after the e
 ## Using it
 
 1. **Scan** - choose the folder (and whether to include sub-folders), press *Start reading*. Photos are read in parallel and appear as each one finishes. A folder that holds dated copies saved by Emberstamp (it contains a small `.emberstamp-output` file) is skipped when you read a folder above it, so copies are never read again as new photos.
+   * **If you have reviewed some of these photos before**, a box appears when the folder has been read: *"You already reviewed some of these photos ... Bring it back?"* - see [Your review work is remembered](#your-review-work-is-remembered).
 2. **Review** - everything marked *Check* or *No stamp* is listed first. For each photo you see the scan with the search windows and the stamp it chose, the stamp **enlarged and upright**, what the reader (and the AI helper, if on) read, and the corners side by side.
    * `Enter` confirm - `Up`/`Down` move - start typing digits to enter a date (`1998-07-15`, `7 15 98`, `'98 7 15`)
    * `Ctrl+B` same date as the photo before - `Del` no date - `R` / `Shift+R` turn the photo
@@ -31,8 +32,19 @@ A release is made automatically from every push to `main` - but only after the e
    * click a **corner** to read just that corner (on a photo whose date you already chose this only tells you what it read - your date is kept) - `A` ask the AI helper
    * there are also buttons to confirm every photo whose date neighbouring photos back up, to read unsure photos again using their neighbours' dates, and to auto-rotate
 3. **Save** - pick an output folder. The date is written into the file (EXIF `DateTimeOriginal`, for JPEG and PNG, without re-compressing the picture) and set as the file's date (noon, one second apart per photo so the scan order is kept). Optional: date-first names, a folder per year. Two photos with the same name never overwrite each other (the second becomes `name_2.jpg`), and a copy is never written over the photo it is a copy of. *Change the originals* keeps each file's name and puts a backup of the first, true original in a `.emberstamp-backups` folder beside the photos before replacing it.
-   * A turn you gave a photo is saved so it looks right everywhere: a PNG's picture is turned (lossless), a JPEG gets the EXIF orientation tag (lossless). You can force either way.
-4. **Settings** - five sections, with a jump bar at the top: **Reading** (stamp spots, window size, digit size, how sure it must be, date order, year range, the brightened read), **Teaching** (three numbered steps - see below), **AI helper**, **Appearance** (light/dark theme and colour), **Troubleshooting** (the log).
+   * A turn you gave a photo is saved so it looks right everywhere: a PNG's picture is turned (lossless), a JPEG gets the EXIF orientation tag (lossless). You can force either way. A photo you did *not* turn keeps the orientation tag it already had.
+4. **Settings** - six sections, with a jump bar at the top: **Reading** (stamp spots, window size, digit size, how sure it must be, date order, year range, the brightened read), **Your work** (remember my review work), **Teaching** (three numbered steps - see below), **AI helper**, **Appearance** (light/dark theme and colour), **Troubleshooting** (the log).
+
+### Your review work is remembered
+
+The dates you confirm, the photos you leave without a date (`Del`) and the turns you give photos used to live only while the program was open and the folder was not read again. Now Emberstamp **remembers them** and **asks each time**: after a folder is read, if some of its photos have remembered work, a box offers to bring it back (*Bring it back* / *Not now*). Rules:
+
+* **Nothing returns without your yes**, and your photo files are never touched.
+* A photo you have **already decided about this time keeps what you decided** - the newer decision wins.
+* A photo whose **file has changed** since (different size or modified time) is left alone.
+* Photos you had **not decided about are read fresh**, so a better reader or new settings still help them.
+* Only *where on which scan* and *what you decided* is kept - no pictures.
+* **Settings > Your work** has the switch (*Remember my review work and offer to bring it back*). Off means nothing new is remembered and nothing is offered. *Forget what was kept* empties it.
 
 ### What the status words mean
 
@@ -143,7 +155,7 @@ crates/ember-core/        the engine (pure Rust, no UI, no network) + its tests
   tests/synthetic_scans.rs  drawn scans in all four orientations
 app/src-tauri/            the desktop backend (Tauri 2)
   src/commands/           what the window can call - thin
-  src/services/           scanning, AI helper, previews, settings, decisions, neighbours, teaching, the log
+  src/services/           scanning, AI helper, previews, settings, decisions, neighbours, teaching, saved review work, the log
   src/state.rs            what the app holds while it runs
 app/src/                  the Material 3 frontend (Lit + Material Web)
   theme/, services/ (api.ts and typed bridges), state/store.ts, components/, pages/
@@ -171,12 +183,12 @@ Engine tests: `cargo test -p ember-core --release`. The app crate's own tests: `
 ## What is and is not tested
 
 * **Run by CI on every pull request and push to `main`:** the engine tests (`cargo test -p ember-core`): image primitives; print trimming and search windows; the stamp score map; reading drawn seven-segment dates upright and slanted; date parsing (all camera orders, stray/merged groups, impossible dates); EXIF writing for JPEG and PNG; saving copies without touching the original; the trained reader's Rust-versus-Python parity check; and an end-to-end run on drawn scans with distractors in all four orientations, where at least 6 of 8 must be right and **none may be wrong while marked Read**. CI also type-checks the interface (`tsc --noEmit`) and builds the Windows program.
-* **The app crate's tests** (the Rust under `app/src-tauri`: scanning, saving, settings, the teaching services, the crops-to-check logic) were **never compiled by CI** until recently, because a release build does not compile test code. CI now runs them as an *informational* step: a failure is posted on the pull request but does not block a release yet.
+* **The app crate's tests** (the Rust under `app/src-tauri`: scanning, saving, settings, saved review work, the teaching services, the crops-to-check logic) were **never compiled by CI** until recently, because a release build does not compile test code. CI now runs them as an *informational* step: a failure is posted on the pull request but does not block a release yet.
 * **Not tested yet:** real scans (there are none in the repository - try a batch and report back), real calls to Gemini or OpenRouter (reply handling is unit-tested; requests follow each service's documented format), training the finder end to end on a real PC (the dataset-building and scoring logic is exercised with generated photos; the Ultralytics calls and the ONNX export of a fine-tuned model have not been run), and how the window looks on your screen.
 
 ## Where your data lives
 
-In the program's config folder (`%APPDATA%` on Windows; Settings > Troubleshooting shows the log's path next to it): `settings.json` (an unreadable one is kept as `settings.json.bad-<time>`, never silently replaced), `spots.json` (your remembered stamp spots), `marks.jsonl` (every box you drew and every date you confirmed - only *where on which scan*, no pictures; it is how the program tells a box you drew from one the finder found), `learn/` (readers you taught), `finder/` (finders you taught and the script's working files), `teaching/` (the default folder for `labels.csv`, `boxes.csv` and `crops/`), and the log. Beside your photos: `.emberstamp-backups/` (backups made by *change the originals*) and, in an output folder, `.emberstamp-output` (a marker so a later scan of a folder above it skips the copies). Your scans are only ever read, except when you choose *change the originals*.
+In the program's config folder (`%APPDATA%` on Windows; Settings > Troubleshooting shows the log's path next to it): `settings.json` (an unreadable one is kept as `settings.json.bad-<time>`, never silently replaced), `spots.json` (your remembered stamp spots), `marks.jsonl` (every box you drew and every date you confirmed - only *where on which scan*, no pictures; it is how the program tells a box you drew from one the finder found), `work.jsonl` and `work_mode.txt` (your remembered review work and whether it is on - see above), `learn/` (readers you taught), `finder/` (finders you taught and the script's working files), `teaching/` (the default folder for `labels.csv`, `boxes.csv` and `crops/`), and the log. Beside your photos: `.emberstamp-backups/` (backups made by *change the originals*) and, in an output folder, `.emberstamp-output` (a marker so a later scan of a folder above it skips the copies). Your scans are only ever read, except when you choose *change the originals*.
 
 ## Known limits
 
@@ -184,7 +196,8 @@ In the program's config folder (`%APPDATA%` on Windows; Settings > Troubleshooti
 * Non-4x6 prints need *Prints are standard 4x6* switched off (then the whole border is searched, slower).
 * TIFF and other formats get the file date and name but no date inside the file.
 * The stamp finder can miss a stamp; when it does, a correctly read stamp still waits for a check (rule 6 above). Teaching the finder from boxes you drew is the fix.
-* Your review work (confirmed dates, turns) lives in memory: reading a folder again starts from scratch. Save dated copies as you go.
+* Remembered review work is matched by the photo's path, size and modified time: a photo you moved, renamed or saved over (for example with *change the originals*) is not matched and is read fresh.
+* A saved copy's file date is set in UTC (noon), not your local time zone. That was a deliberate decision not to change (it needs a build feature for a cosmetic gain).
 
 ## Licence
 
