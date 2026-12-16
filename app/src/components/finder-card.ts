@@ -98,9 +98,27 @@ export class FinderCard extends LitElement {
 
   private async refresh() {
     try {
-      this.status = await finderApi.status();
+      const s = await finderApi.status();
+      this.status = s;
+      // You can leave Settings during a run (to review photos) and come back; the events were missed meanwhile, so
+      // ask what happened. A result already on screen is never replaced.
+      if (s.running && this.progress === null && this.result === null) this.progress = s.progress;
+      if (!s.running && this.result === null && s.lastFinished) {
+        this.progress = null;
+        this.result = s.lastFinished;
+      }
     } catch (e) {
       this.note = { text: errorText(e), error: true };
+    }
+  }
+
+  /** The result has been seen: close it, and tell the app so it is not shown again next time. */
+  private async close() {
+    this.result = null;
+    try {
+      await finderApi.dismiss();
+    } catch {
+      /* it only means the same result may show once more */
     }
   }
 
@@ -155,7 +173,7 @@ export class FinderCard extends LitElement {
     try {
       await finderApi.use(id);
       this.note = { text: id ? "That finder is now in use." : "Will Pike's finder, built into the program, is in use again.", error: false };
-      if (thenClose) this.result = null;
+      if (thenClose) await this.close();
       await this.refresh();
     } catch (e) {
       this.note = { text: errorText(e), error: true };
@@ -285,9 +303,9 @@ export class FinderCard extends LitElement {
       <div class="block">
         <div class="body-large">${c.trusted} ${c.trusted === 1 ? "photo" : "photos"} with a stamp box to learn from</div>
         <div class="body-medium muted">
-          ${c.train} to practise on, ${c.held} kept aside to test with. Boxes you draw yourself are the most reliable teachers (in Review press <b>M</b>
-          and drag a box round the stamp). Only boxes that were marked or found and then read to the date you confirmed are used, so a photo whose
-          date you typed over the app's reading is left out. Boxes are saved from the moment the saving switch is on: photos confirmed before that have none.
+          ${c.train} to practise on, ${c.held} kept aside to test with. What helps most is a box you draw yourself (in Review press <b>M</b> and drag a box
+          round the stamp) on a photo the app got wrong: it is used even if you then had to type the date. A stamp the app found on its own is only used when
+          it read the date you confirmed. Boxes are saved from the moment the saving switch is on: photos confirmed before that have none.
         </div>
         ${s.canContinue
           ? html`<div class="opt">
@@ -338,7 +356,7 @@ export class FinderCard extends LitElement {
   }
 
   private renderResult(f: FinderFinished) {
-    const close = html`<md-text-button @click=${() => (this.result = null)}>Close</md-text-button>`;
+    const close = html`<md-text-button @click=${() => void this.close()}>Close</md-text-button>`;
     if (f.cancelled) {
       return html`<div class="block"><div class="body-large">Stopped</div><div class="body-medium muted">Nothing was changed.</div><div class="r">${close}</div></div>`;
     }
@@ -346,7 +364,7 @@ export class FinderCard extends LitElement {
       return html`<div class="block"><div class="body-large bad">It could not finish</div><div class="body-medium">${f.error}</div><div class="r">${close}</div></div>`;
     }
     const numbers = `On the ${f.photosHeld} photos kept aside to test with: score ${pct(f.map50Before)} before, ${pct(f.map50After)} now (how well its boxes match yours); stamps found ${pct(f.recallBefore)} before, ${pct(f.recallAfter)} now.`;
-    const caution = "The best round was picked on those same photos, so treat a small gain with care.";
+    const caution = "These photos were never used to teach it or to pick its best round, but with so few of them a small gain can still be luck.";
     if (f.switched) {
       return html`<div class="block">
         <div class="body-large good">Better - and now in use</div>

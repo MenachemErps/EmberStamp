@@ -45,6 +45,10 @@ export interface FinderStatus {
   /** Why a run cannot start yet (null = it can). */
   ready: string | null;
   running: boolean;
+  /** Where a run in progress is - for a window that came back to Settings part-way through. */
+  progress: FinderProgress | null;
+  /** How the last run ended, until it is dismissed - for a window that was not looking when it finished. */
+  lastFinished: FinderFinished | null;
   finders: FinderInfo[];
 }
 
@@ -85,6 +89,8 @@ export const finderApi = {
   start: (fromOriginal?: boolean) => invoke<void>("finder_start", { fromOriginal: fromOriginal ?? false }),
   /** Stop the run; nothing is changed. */
   stop: () => invoke<void>("finder_stop"),
+  /** The result of the last run has been shown; forget it. */
+  dismiss: () => invoke<void>("finder_dismiss"),
   /** Switch to a saved finder, or (null) back to the one built into the program. */
   use: (id: string | null) => invoke<void>("finder_use", { id }),
   remove: (id: string) => invoke<void>("finder_delete", { id }),
