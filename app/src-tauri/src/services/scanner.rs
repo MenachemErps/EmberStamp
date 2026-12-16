@@ -128,6 +128,25 @@ fn take_ai_call(state: &AppState, limit: u32) -> bool {
         .is_ok()
 }
 
+/// What Review says when a photo's best reading is NOT the one the plain search settled on: a remembered stamp spot, the
+/// second-chance search for faint dots or dashes, or the brightened read took its place. The plain search's reason would be
+/// about a different reading, so it is not shown; what all three have in common is true of each.
+const EXTRA_SEARCH_WHY: &str = "it came from an extra search (a stamp spot you remembered, the second-chance search for faint dots or dashes, or the brightened read), and a date found that way always waits for you to confirm it";
+
+/// Why a photo needs a look, in words, for Review to show without the log: the engine's own sentence, but only when it is
+/// about the reading that ended up best (`verdict` is the sentence and a key of the reading it was about). `None` for a
+/// photo that does not need a look.
+fn why_for(a: &ember_core::Analysis, verdict: Option<(String, String)>) -> Option<String> {
+    if a.status != ember_core::Status::Check {
+        return None;
+    }
+    let best = a.best.as_ref()?;
+    match verdict {
+        Some((why, about)) if about == ember_core::diag::reading_key(&best.text, best.stamp) => Some(why),
+        _ => Some(EXTRA_SEARCH_WHY.to_string()),
+    }
+}
+
 /// Analyse one record. With `batch`, a photo that wants the AI is returned as [`Pending`] (its
 /// stamp close-ups encoded) instead of being asked about on its own. Blocking. `settings` are the ones the scan
 /// started with, so a setting changed half-way does not make one folder read two different ways.
@@ -143,6 +162,8 @@ fn analyse(app: &AppHandle, id: usize, batch: bool, settings: &Settings) -> Resu
             // notes left behind (the log can be switched off mid-scan) would pile up and land in
             // the next photo's block.
             let notes = ember_core::diag::take();
+            // The engine's reason this photo needs a look is kept whatever the log level; take it on the same thread, now.
+            let verdict = ember_core::diag::take_verdict();
             if logger::enabled(1) {
                 logger::write(
                     1,
@@ -157,6 +178,7 @@ fn analyse(app: &AppHandle, id: usize, batch: bool, settings: &Settings) -> Resu
                     ),
                 );
             }
+            rec.why = why_for(&analysis, verdict);
             rec.analysis = Some(analysis);
             rec.enhanced = enhanced;
             rec.error = None;
@@ -195,6 +217,7 @@ fn analyse(app: &AppHandle, id: usize, batch: bool, settings: &Settings) -> Resu
             logger::write(1, &format!("photo #{id} \"{}\" could not be opened: {e}", rec.name));
             rec.error = Some(e.to_string());
             rec.enhanced = None;
+            rec.why = None;
         }
     }
     decide::apply(&mut rec, settings);
@@ -419,6 +442,7 @@ pub fn start(app: AppHandle, folder: PathBuf, recursive: bool) -> Result<usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ember_core::{Analysis, Rect, Reading, Status};
 
     fn temp_root(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -465,5 +489,45 @@ mod tests {
             assert!(take_ai_call(&state, 0), "0 means no limit");
         }
         assert_eq!(state.ai_calls.load(Ordering::SeqCst), 5);
+    }
+
+    fn check_analysis(text: &str) -> Analysis {
+        let best: Reading = serde_json::from_value(serde_json::json!({
+            "text": text, "date": "1998-07-15", "order": "MDY", "alternatives": [], "confidence": 0.5, "strength": 0.5,
+            "corner": "bottom-right", "stamp": { "x": 10, "y": 20, "w": 90, "h": 14 }, "rotation": 0
+        }))
+        .expect("a Reading");
+        Analysis {
+            width: 600,
+            height: 400,
+            print_rect: Rect::new(0, 0, 600, 400),
+            windows: Vec::new(),
+            best: Some(best.clone()),
+            candidates: vec![best],
+            status: Status::Check,
+            elapsed_ms: 0,
+        }
+    }
+
+    #[test]
+    fn the_engines_reason_is_shown_only_for_the_reading_it_is_about() {
+        let a = check_analysis("7 15 '98");
+        let key = ember_core::diag::reading_key("7 15 '98", a.best.as_ref().unwrap().stamp);
+        // the engine's own sentence, about this very reading
+        let why = "the stamp finder saw no stamp on this photo".to_string();
+        assert_eq!(why_for(&a, Some((why.clone(), key))).as_deref(), Some(why.as_str()));
+        // about some other reading (a spot, the second-chance search or the brightened read took the best place): never the engine's
+        let other = ember_core::diag::reading_key("6 4 '99", a.best.as_ref().unwrap().stamp);
+        assert_eq!(why_for(&a, Some((why.clone(), other))).as_deref(), Some(EXTRA_SEARCH_WHY));
+        // no reason from the plain search at all (the spot reader settled it alone)
+        assert_eq!(why_for(&a, None).as_deref(), Some(EXTRA_SEARCH_WHY));
+        // a photo that is not "check" needs none
+        let mut ok = check_analysis("7 15 '98");
+        ok.status = Status::Ok;
+        assert!(why_for(&ok, None).is_none());
+        // and a check with no reading has nothing to be about
+        let mut empty = check_analysis("7 15 '98");
+        empty.best = None;
+        assert!(why_for(&empty, None).is_none());
     }
 }
