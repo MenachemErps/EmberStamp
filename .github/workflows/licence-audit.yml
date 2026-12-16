@@ -1,5 +1,5 @@
-# TEMPORARY. Lists the licence of every library the program uses and posts the result as a comment on the pull request.
-# It exists only on a branch that is never merged.
+# TEMPORARY. Lists the licence of every library the program uses, and every place in the repository that names the repository
+# or its owner (for a rename), and posts the result as a comment on the pull request. It exists only on a branch that is never merged.
 name: Licence audit
 
 on:
@@ -17,43 +17,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - name: Rust crates
         run: |
           cargo install cargo-license --locked
-          cargo license --tsv --avoid-dev-deps --manifest-path app/src-tauri/Cargo.toml > rust-app.tsv 2> rust-app.err || true
-          cargo license --tsv --avoid-dev-deps --manifest-path crates/ember-core/Cargo.toml > rust-core.tsv 2> rust-core.err || true
+          cargo license --tsv --avoid-dev-deps --manifest-path app/src-tauri/Cargo.toml 2> rust-app.err | tail -n +2 > rust-app.tsv || true
+          cargo license --tsv --avoid-dev-deps --manifest-path crates/ember-core/Cargo.toml 2> rust-core.err | tail -n +2 > rust-core.tsv || true
           cat rust-app.tsv rust-core.tsv | sort -u > rust-all.tsv
-          wc -l rust-all.tsv rust-app.err rust-core.err
-      - name: npm packages
-        working-directory: app
-        run: |
-          npm install --no-audit --no-fund > ../npm-install.log 2>&1 || true
-          npx --yes license-checker@25 --production --csv > ../js.csv 2> ../js.err || true
-          wc -l ../js.csv ../js.err
+          wc -l rust-all.tsv
       - name: Write and post the summary
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           {
-            echo "### Licences of the Rust crates the program uses (count per licence)"
+            echo "### Rust crates: $(wc -l < rust-all.tsv) in all (header row removed this time). Licences, counted"
             echo '```'
-            tail -n +2 rust-all.tsv | cut -f5 | sort | uniq -c | sort -rn | head -n 40
+            cut -f5 rust-all.tsv | sort | uniq -c | sort -rn | head -n 40
             echo '```'
-            echo "### Any Rust crate whose licence is NOT plainly permissive (GPL, LGPL, MPL, SSPL, unknown, ...)"
+            echo "### Any crate whose licence is not on this plain list (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, Unlicense, CC0, 0BSD, BSL-1.0, CDLA-Permissive)"
             echo '```'
-            tail -n +2 rust-all.tsv | cut -f1,2,5 | grep -i -E 'GPL|MPL|SSPL|BUSL|Unknown|proprietary|CC-BY|Unlicense|EPL|CDDL|OFL|Zlib|ISC|BSL' | head -n 80 || true
+            cut -f1,2,5 rust-all.tsv | grep -v -E $'\t(MIT|Apache-2.0|BSD-[23]-Clause|ISC|Zlib|Unicode-3.0|0BSD|Unlicense|CDLA-Permissive-2.0)( |$)' | grep -v -E $'\t(Apache-2.0|MIT|MIT-0|ISC|BSD-[23]-Clause|Zlib|Unlicense|CC0-1.0|BSL-1.0|BlueOak-1.0.0|LLVM-exception|Unicode-3.0|\\(|\\)| |OR|AND|WITH)+$' | head -n 60 || true
             echo '```'
-            echo "### Licences of the npm packages (production, count per licence)"
+            echo "### Every line that names this repository, its owner, or the old program name (lock files left out)"
             echo '```'
-            tail -n +2 js.csv | sed -E 's/"//g' | awk -F',' '{print $2}' | sort | uniq -c | sort -rn | head -n 30
+            git grep -n -I -i -E 'menachemerps|emberstamp|github[.]com' -- . ':!Cargo.lock' ':!app/package-lock.json' ':!.github/workflows/licence-audit.yml' | cut -c1-220 | head -n 120 || true
             echo '```'
-            echo "### npm packages whose licence is not plainly permissive"
-            echo '```'
-            tail -n +2 js.csv | sed -E 's/"//g' | awk -F',' '{print $1" -> "$2}' | grep -i -E 'GPL|MPL|SSPL|UNKNOWN|UNLICENSED|CC-BY|EPL|CDDL' | head -n 40 || true
-            echo '```'
-            echo "Errors (first lines): $(head -c 400 rust-app.err | tr '\n' ' ') | $(head -c 300 js.err | tr '\n' ' ')"
           } > comment.md
           gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --body-file comment.md
