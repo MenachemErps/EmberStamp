@@ -3,7 +3,8 @@
 #              docs/FINDER.md), otherwise Will Pike's finder (a YOLO model, AGPL-3.0, see docs/THIRD-PARTY.md) from
 #              Hugging Face, exported to ONNX. Cached; the downloaded one is never committed to the repository.
 #   engine   - fast Linux run of the ember-core tests (the reading logic), with the finder bundled
-#   app      - the Windows program (installer + portable exe), in parallel with engine. It also runs the APP crate's own
+#   app      - the Windows program (installer + portable exe), in parallel with engine. It also type-checks the window,
+#              runs the small test of the Scan page's reasons card (app/tests), and runs the APP crate's own
 #              tests (informational for now: a failure is posted on the pull request but does not stop the release).
 #              A release build does not compile #[cfg(test)] code, so before this step those tests were never even compiled.
 #              It also keeps the exact library versions the build used (Cargo.lock, app/package-lock.json) as an artifact.
@@ -20,9 +21,9 @@ name: Build
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE", "NOTICE"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE", "NOTICE"]
   workflow_dispatch:
 
 permissions:
@@ -168,6 +169,12 @@ jobs:
         run: |
           set -o pipefail
           npx tsc --noEmit 2>&1 | tee ../tsc.log
+      - name: Test the Scan page's reasons card
+        working-directory: app
+        shell: bash
+        run: |
+          set -o pipefail
+          node --experimental-strip-types tests/why-summary.test.mts 2>&1 | tee ../why-test.log
       - name: Make icons
         working-directory: app
         shell: bash
@@ -186,16 +193,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          touch build.log npm.log tsc.log
+          touch build.log npm.log tsc.log why-test.log
           {
             echo "### Windows build failed"
             echo '```'
-            grep -nE "^(error|warning: unused)|error TS|ERR!|Error:|failed to" -A 14 tsc.log build.log npm.log | head -n 300 || true
+            grep -nE "^(error|warning: unused)|error TS|ERR!|Error:|failed to|AssertionError" -A 14 tsc.log build.log npm.log why-test.log | head -n 300 || true
             echo '```'
             echo '<details><summary>Last lines</summary>'
             echo
             echo '```'
-            tail -n 60 tsc.log build.log
+            tail -n 60 tsc.log why-test.log build.log
             echo '```'
             echo '</details>'
           } > comment.md
