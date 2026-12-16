@@ -11,7 +11,10 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(app: AppHandle, state: State<'_, AppState>, mut settings: Settings) -> Result<Settings, String> {
+pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Result<Settings, String> {
+    // Anything that makes no sense (the first year after the last, a batch of 500, an empty model name) is put right
+    // here, so what is saved and what the rest of the app uses is always something a person could have chosen.
+    let mut settings = settings.sanitized();
     // The remembered stamp spots are kept by the app itself (see state.rs). The screen's copy may be
     // older than they are, so whatever it sends back for them is ignored.
     settings.engine.spots.clear();
