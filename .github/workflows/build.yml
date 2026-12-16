@@ -1,6 +1,7 @@
 # Four jobs:
-#   finder  - gets the stamp finder (a YOLO model by Will Pike, AGPL-3.0, see docs/THIRD-PARTY.md) from
-#             Hugging Face and exports it to ONNX. Cached; never committed to the repository.
+#   finder  - gets the stamp finder: your own models/finder.onnx when one is committed to the repository (see
+#             docs/FINDER.md), otherwise Will Pike's finder (a YOLO model, AGPL-3.0, see docs/THIRD-PARTY.md) from
+#             Hugging Face, exported to ONNX. Cached; the downloaded one is never committed to the repository.
 #   engine  - fast Linux run of the ember-core tests (the reading logic), with the finder bundled
 #   app     - the Windows program (installer + portable exe), in parallel with engine
 #   release - only on main, only if all three passed: publishes the exe files as the latest release
@@ -31,18 +32,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Use your own finder if one is in the repository
+        id: own
+        run: |
+          if [ -f models/finder.onnx ]; then
+            mkdir -p finder-out
+            cp models/finder.onnx finder-out/finder.onnx
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "Using models/finder.onnx as the built-in finder (nothing is downloaded)."
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No models/finder.onnx, so the default finder is downloaded."
+          fi
       - name: Look for a cached export
         id: cache
+        if: steps.own.outputs.found != 'true'
         uses: actions/cache@v4
         with:
           path: finder-out/finder.onnx
           key: finder-onnx-v1-${{ hashFiles('tools/finder/export_finder.py') }}
       - uses: actions/setup-python@v5
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.own.outputs.found != 'true' && steps.cache.outputs.cache-hit != 'true'
         with:
           python-version: "3.12"
       - name: Download the finder and export it to ONNX
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.own.outputs.found != 'true' && steps.cache.outputs.cache-hit != 'true'
         env:
           # PyTorch's CPU-only wheels (much smaller than the default CUDA ones). The address is
           # built from parts on purpose: the tool chain that pushes this repo mangles literal URLs.
