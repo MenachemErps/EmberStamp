@@ -24,16 +24,23 @@
 //!   the date in the stamp's order with a `?` in front (`how=check`).
 //!   `train_stamps.py` leaves `?` rows out until you delete the `?` after a look.
 //!
-//! The box in `boxes.csv` carries the same `how`, and the finder's trainer uses only `marked`, `read` and
-//! `enhanced` boxes.
+//! `boxes.csv` is kept for the stamp finder, and what it holds is decided a little differently from the reader's labels,
+//! because the finder only needs to know WHERE the stamp is, not what it says:
+//! * a stamp the app found and read to the date you confirmed keeps its own kind (`read`, `enhanced`);
+//! * a box you drew (Review > Mark the stamp, recorded in `marks.jsonl`) is a true answer even when the reader got
+//!   the date wrong and you had to type it - that is the finder's best lesson - so it is `marked` whatever the date;
+//! * the engine gives boxes the finder located the same corner as boxes you draw, so that is not how they are told
+//!   apart: `marks.jsonl` is. A box the finder found is never called `marked`.
+//! The finder's trainer uses only `marked`, `read` and `enhanced` boxes.
 
-use crate::services::logger;
+use crate::services::{logger, marks};
 use crate::state::{AppState, PhotoRecord, ReviewStatus};
 use chrono::Datelike;
 use ember_core::learn::boxes;
-use ember_core::{upright_crop, Corner, EngineOptions, Reading, Rect};
+use ember_core::{upright_crop, EngineOptions, Reading, Rect};
 use image::{ImageFormat, RgbImage};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
@@ -77,6 +84,63 @@ enum Saved {
     NoStamp,
 }
 
+/// A box you drew round the stamp of one photo, as Review recorded it in `marks.jsonl`.
+struct Mark {
+    /// What you drew, in scan pixels.
+    drawn: Rect,
+    /// The stamp row the app found inside it, when it found one (what the photo's best reading was then).
+    found: Option<Rect>,
+    /// The turn that makes the stamp read upright.
+    turn: u16,
+}
+
+/// A photo's path in a form that is the same however it was written (slashes, case).
+fn path_key(p: &str) -> String {
+    p.trim().replace('\\', "/").to_lowercase()
+}
+
+fn rect_of(v: &serde_json::Value) -> Option<Rect> {
+    let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).filter(|x| *x <= u32::MAX as u64).map(|x| x as u32);
+    Some(Rect::new(n("x")?, n("y")?, n("w")?, n("h")?))
+}
+
+/// The last box you drew on each photo (a later line for the same photo replaces an earlier one). A line that cannot
+/// be read is skipped; no file means no boxes.
+fn read_marks(config_dir: &Path) -> HashMap<String, Mark> {
+    let mut out = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(marks::path(config_dir)) else { return out };
+    for line in text.lines() {
+        if !line.contains("\"t\":\"mark\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let (Some(path), Some(drawn)) = (v.get("path").and_then(|p| p.as_str()), v.get("box").and_then(rect_of)) else { continue };
+        let found = v.get("read").and_then(|r| r.get("stamp")).and_then(rect_of);
+        let turn = v.get("turn").and_then(|t| t.as_u64()).map(|t| t as u16).unwrap_or(0);
+        out.insert(path_key(path), Mark { drawn, found, turn });
+    }
+    out
+}
+
+/// Which box the finder should learn for this photo, the turn that makes it upright, and how far to trust it
+/// (`None` = nothing worth keeping).
+/// * `how` is the kind the reader's label got; `drawn_best` is true when the app's best reading is the row found
+///   inside a box you drew.
+fn choose_box(best: Option<&Reading>, how: &str, drawn_best: bool, mark: Option<&Mark>) -> Option<(Rect, u16, String)> {
+    let trusted = matches!(how, "read" | "marked" | "enhanced");
+    match (best, mark) {
+        // The reading agrees with the date you confirmed: its tight row is the stamp. It is yours when it came from
+        // a box you drew, and otherwise keeps its own kind.
+        (Some(b), _) if trusted => Some((b.stamp, b.rotation, if drawn_best { "marked".to_string() } else { how.to_string() })),
+        // The app found nothing, or what it found was not the date you confirmed - but you drew a box. That box is
+        // the true answer, and it is where the app failed.
+        (_, Some(m)) => Some((m.drawn, m.turn, "marked".to_string())),
+        // Only the app's own box, not trusted (it stays in the file so it can be looked at, but is not learned from).
+        (Some(b), None) => Some((b.stamp, b.rotation, how.to_string())),
+        (None, None) => None,
+    }
+}
+
 fn folder_of(state: &AppState) -> Option<String> {
     let s = state.settings();
     if !s.training.enabled {
@@ -104,7 +168,9 @@ pub fn on_date_set(app: &AppHandle, rec: &PhotoRecord) {
         };
         let engine = state.settings().engine;
         let result = if rec.status == ReviewStatus::Confirmed && rec.date.is_some() {
-            load(&state, &rec).and_then(|img| save_one(Path::new(&folder), &rec, &img, &engine).map(|_| ()))
+            let marks = read_marks(&state.config_dir);
+            let mark = marks.get(&path_key(&rec.path));
+            load(&state, &rec).and_then(|img| save_one(Path::new(&folder), &rec, &img, &engine, mark).map(|_| ()))
         } else {
             remove_one(Path::new(&folder), &rec)
         };
@@ -142,15 +208,18 @@ pub fn save_all(app: &AppHandle) -> Result<SaveAllResult, String> {
     if recs.is_empty() {
         return Err("No confirmed dates yet - confirm some in Review first.".into());
     }
+    let marks = read_marks(&state.config_dir);
     let mut res = SaveAllResult::default();
     for rec in &recs {
-        if rec.analysis.as_ref().and_then(|a| a.best.as_ref()).is_none() {
+        let mark = marks.get(&path_key(&rec.path));
+        // Nothing found and no box drawn: nothing to learn from.
+        if rec.analysis.as_ref().and_then(|a| a.best.as_ref()).is_none() && mark.is_none() {
             res.without_stamp += 1;
             continue;
         }
         let outcome = ember_core::load_rgb(Path::new(&rec.path))
             .map_err(|e| e.to_string())
-            .and_then(|img| save_one(Path::new(&folder), rec, &img, &engine));
+            .and_then(|img| save_one(Path::new(&folder), rec, &img, &engine, mark));
         match outcome {
             Ok(Saved::Sure) => res.saved += 1,
             Ok(Saved::Unsure) => {
@@ -196,30 +265,40 @@ pub fn info(state: &AppState) -> TrainingInfo {
     TrainingInfo { enabled: s.training.enabled, folder, rows, unsure }
 }
 
-/// The row for `boxes.csv`: where on the whole photo the stamp is, in the photo's own pixels.
+/// The row for `boxes.csv`: where on the whole photo the stamp is, in the photo's own pixels (the scan is read as it
+/// is stored; the turn you give a photo in Review is only for viewing it).
 /// `None` when the box is too small or not on the photo (nothing sensible to learn from).
-fn box_row(rec: &PhotoRecord, img: &RgbImage, best: &Reading, how: &str, date: &str) -> Option<boxes::BoxRow> {
+fn box_row(rec: &PhotoRecord, img: &RgbImage, rect: Rect, rotation: u16, how: &str, date: &str) -> Option<boxes::BoxRow> {
     let row = boxes::BoxRow {
         photo: rec.path.clone(),
         width: img.width(),
         height: img.height(),
-        rect: best.stamp.clamp_to(img.width(), img.height()),
-        rotation: best.rotation,
+        rect: rect.clamp_to(img.width(), img.height()),
+        rotation,
         how: how.to_string(),
         date: date.to_string(),
     };
     row.valid().then_some(row)
 }
 
-fn save_one(folder: &Path, rec: &PhotoRecord, img: &RgbImage, engine: &EngineOptions) -> Result<Saved, String> {
+fn save_one(folder: &Path, rec: &PhotoRecord, img: &RgbImage, engine: &EngineOptions, mark: Option<&Mark>) -> Result<Saved, String> {
     let Some(date) = rec.date.as_deref() else { return Ok(Saved::NoStamp) };
     let Some(best) = rec.analysis.as_ref().and_then(|a| a.best.as_ref()) else {
         // Nowhere to cut: drop an older crop of this photo, if there is one.
         remove_one(folder, rec)?;
+        // The app found no stamp at all. A box you drew is still a true answer to "where is it?", and this is
+        // exactly the case the finder most needs to learn from.
+        if let Some((rect, turn, how)) = choose_box(None, "", false, mark) {
+            let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+            boxes::upsert(folder, &rec.path, box_row(rec, img, rect, turn, &how, date))
+                .map_err(|e| format!("where the stamp is could not be saved: {e}"))?;
+        }
         return Ok(Saved::NoStamp);
     };
     let print_long = rec.analysis.as_ref().map(|a| a.print_rect.w.max(a.print_rect.h) as f32).unwrap_or(0.0);
-    let (text, how) = label(date, best, engine, print_long, rec.enhanced.is_some())
+    // True when the reading the app holds is the row found inside a box you drew (not one the finder or a window found).
+    let drawn = mark.map_or(false, |m| m.found == Some(best.stamp));
+    let (text, how) = label(date, best, engine, print_long, rec.enhanced.is_some(), drawn)
         .ok_or_else(|| format!("{date} is not a date"))?;
     let crop = cut(img, best.stamp, best.rotation);
     if crop.width() < 8 || crop.height() < 8 {
@@ -237,7 +316,8 @@ fn save_one(folder: &Path, rec: &PhotoRecord, img: &RgbImage, engine: &EngineOpt
     let row = vec![rel.clone(), text.clone(), rec.path.clone(), date.to_string(), how.to_string()];
     upsert_row(folder, &rel, Some(row))?;
     // Where the stamp is, for the finder. A box that makes no sense replaces an older one with nothing.
-    boxes::upsert(folder, &rec.path, box_row(rec, img, best, how, date))
+    let row = choose_box(Some(best), how, drawn, mark).and_then(|(rect, turn, kind)| box_row(rec, img, rect, turn, &kind, date));
+    boxes::upsert(folder, &rec.path, row)
         .map_err(|e| format!("the crop was saved, but where the stamp is was not: {e}"))?;
     Ok(if text.starts_with('?') { Saved::Unsure } else { Saved::Sure })
 }
@@ -294,9 +374,9 @@ fn usable(text: &str) -> bool {
 
 /// A stamp box far taller or shorter than a row of digits is probably loose (a slid box rather than the
 /// row) or a mismeasure. Training on it teaches the reader a picture it is never given in the app, so
-/// it is held back for a look. A box you drew yourself is always taken as it is.
-fn is_loose(best: &Reading, engine: &EngineOptions, print_long: f32) -> bool {
-    if print_long <= 0.0 || matches!(best.corner, Corner::Custom) {
+/// it is held back for a look. A box you drew yourself (`drawn`) is always taken as it is.
+fn is_loose(best: &Reading, engine: &EngineOptions, print_long: f32, drawn: bool) -> bool {
+    if print_long <= 0.0 || drawn {
         return false;
     }
     let expected = print_long * engine.digit_height.clamp(0.005, 0.1);
@@ -307,19 +387,20 @@ fn is_loose(best: &Reading, engine: &EngineOptions, print_long: f32) -> bool {
 
 /// The label for a confirmed `date` (`YYYY-MM-DD`) and the stamp the app found, and how sure it is.
 /// `print_long` is the long side of the print in pixels (0 when unknown); `enhanced` is true when the reading
-/// came from a brightened copy rather than the normal reader.
-fn label(date: &str, best: &Reading, engine: &EngineOptions, print_long: f32, enhanced: bool) -> Option<(String, &'static str)> {
+/// came from a brightened copy rather than the normal reader; `drawn` is true when the reading is the row found inside
+/// a box you drew (a box the finder located looks the same to the engine, so the reading itself cannot say).
+fn label(date: &str, best: &Reading, engine: &EngineOptions, print_long: f32, enhanced: bool, drawn: bool) -> Option<(String, &'static str)> {
     let d = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
     let read = clean(&best.text);
     // The text a stamp prints is the same whichever way its numbers are understood, so a reading that
     // can mean the confirmed date (as read, or with day and month swapped) is the exact label.
     let same = best.date.as_deref() == Some(date) || best.alternatives.iter().any(|a| a == date);
     if same && usable(&read) {
-        return Some(if is_loose(best, engine, print_long) {
+        return Some(if is_loose(best, engine, print_long, drawn) {
             (format!("? {read}"), "loose")
         } else if enhanced {
             (read, "enhanced")
-        } else if matches!(best.corner, Corner::Custom) {
+        } else if drawn {
             // you drew this box round the stamp yourself
             (read, "marked")
         } else {
@@ -458,6 +539,17 @@ fn upsert_row(folder: &Path, key: &str, row: Option<Vec<String>>) -> Result<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ember_core::Corner;
+
+    /// The old meaning of the tests below: a reading from a "custom" corner is one you drew.
+    fn by_corner(date: &str, best: &Reading, engine: &EngineOptions, print_long: f32, enhanced: bool) -> Option<(String, &'static str)> {
+        label(date, best, engine, print_long, enhanced, matches!(best.corner, Corner::Custom))
+    }
+
+    fn mark(drawn: (u32, u32, u32, u32), found: Option<(u32, u32, u32, u32)>) -> Mark {
+        let r = |t: (u32, u32, u32, u32)| Rect::new(t.0, t.1, t.2, t.3);
+        Mark { drawn: r(drawn), found: found.map(r), turn: 0 }
+    }
 
     fn reading_box(text: &str, date: Option<&str>, order: Option<&str>, corner: &str, w: u32, h: u32, rot: u16) -> Reading {
         serde_json::from_value(serde_json::json!({
@@ -480,49 +572,49 @@ mod tests {
     #[test]
     fn a_reading_that_matches_is_the_label() {
         let r = reading("7 15 \u{2019}98", Some("1998-07-15"), Some("MDY"), "bottom-right");
-        assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false), Some(("7 15 '98".into(), "read")));
+        assert_eq!(by_corner("1998-07-15", &r, &engine(), 0.0, false), Some(("7 15 '98".into(), "read")));
     }
 
     #[test]
     fn a_box_you_drew_is_labelled_marked() {
         let r = reading("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom");
-        assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false), Some(("7 15 '98".into(), "marked")));
+        assert_eq!(by_corner("1998-07-15", &r, &engine(), 0.0, false), Some(("7 15 '98".into(), "marked")));
         // ...but a different date than you confirmed still needs a look
-        assert_eq!(label("1998-07-16", &r, &engine(), 0.0, false), Some(("? 7 16 '98".into(), "check")));
+        assert_eq!(by_corner("1998-07-16", &r, &engine(), 0.0, false), Some(("? 7 16 '98".into(), "check")));
     }
 
     #[test]
     fn a_typed_date_follows_the_stamp_order_and_needs_a_look() {
         let r = reading("'98 7 1", Some("1998-07-01"), Some("YMD"), "bottom-right");
-        assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false), Some(("? '98 7 15".into(), "check")));
+        assert_eq!(by_corner("1998-07-15", &r, &engine(), 0.0, false), Some(("? '98 7 15".into(), "check")));
         let z = reading("'98 07 01", None, Some("YMD"), "bottom-right");
-        assert_eq!(label("1998-07-15", &z, &engine(), 0.0, false), Some(("? '98 07 15".into(), "check")));
+        assert_eq!(by_corner("1998-07-15", &z, &engine(), 0.0, false), Some(("? '98 07 15".into(), "check")));
     }
 
     #[test]
     fn a_loose_box_is_held_back_but_a_row_a_sideways_row_and_your_own_box_are_not() {
         // 1800 px long edge x 2% = a digit row about 36 px high.
         let m = |w, h, rot, corner| reading_box("7 15 '98", Some("1998-07-15"), Some("MDY"), corner, w, h, rot);
-        assert_eq!(label("1998-07-15", &m(400, 36, 0, "bottom-right"), &engine(), 1800.0, false), Some(("7 15 '98".into(), "read")));
-        assert_eq!(label("1998-07-15", &m(400, 100, 0, "bottom-right"), &engine(), 1800.0, false), Some(("? 7 15 '98".into(), "loose")));
-        assert_eq!(label("1998-07-15", &m(400, 8, 0, "bottom-right"), &engine(), 1800.0, false), Some(("? 7 15 '98".into(), "loose")));
+        assert_eq!(by_corner("1998-07-15", &m(400, 36, 0, "bottom-right"), &engine(), 1800.0, false), Some(("7 15 '98".into(), "read")));
+        assert_eq!(by_corner("1998-07-15", &m(400, 100, 0, "bottom-right"), &engine(), 1800.0, false), Some(("? 7 15 '98".into(), "loose")));
+        assert_eq!(by_corner("1998-07-15", &m(400, 8, 0, "bottom-right"), &engine(), 1800.0, false), Some(("? 7 15 '98".into(), "loose")));
         // Turned a quarter: the row's height is the box's width.
-        assert_eq!(label("1998-07-15", &m(36, 400, 90, "right-top"), &engine(), 1800.0, false), Some(("7 15 '98".into(), "read")));
-        assert_eq!(label("1998-07-15", &m(100, 400, 270, "right-top"), &engine(), 1800.0, false), Some(("? 7 15 '98".into(), "loose")));
+        assert_eq!(by_corner("1998-07-15", &m(36, 400, 90, "right-top"), &engine(), 1800.0, false), Some(("7 15 '98".into(), "read")));
+        assert_eq!(by_corner("1998-07-15", &m(100, 400, 270, "right-top"), &engine(), 1800.0, false), Some(("? 7 15 '98".into(), "loose")));
         // A box you drew yourself is taken as it is.
-        assert_eq!(label("1998-07-15", &m(400, 100, 0, "custom"), &engine(), 1800.0, false), Some(("7 15 '98".into(), "marked")));
+        assert_eq!(by_corner("1998-07-15", &m(400, 100, 0, "custom"), &engine(), 1800.0, false), Some(("7 15 '98".into(), "marked")));
         // Unknown print size: nothing to compare with.
-        assert_eq!(label("1998-07-15", &m(400, 100, 0, "bottom-right"), &engine(), 0.0, false), Some(("7 15 '98".into(), "read")));
+        assert_eq!(by_corner("1998-07-15", &m(400, 100, 0, "bottom-right"), &engine(), 0.0, false), Some(("7 15 '98".into(), "read")));
     }
 
     #[test]
     fn a_date_read_from_a_brightened_copy_is_labelled_enhanced_and_a_different_one_needs_a_look() {
         let r = reading("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom");
-        assert_eq!(label("1998-07-15", &r, &engine(), 1800.0, true), Some(("7 15 '98".into(), "enhanced")));
+        assert_eq!(by_corner("1998-07-15", &r, &engine(), 1800.0, true), Some(("7 15 '98".into(), "enhanced")));
         // The same reading, normally read, in a box you drew: how=marked.
-        assert_eq!(label("1998-07-15", &r, &engine(), 1800.0, false), Some(("7 15 '98".into(), "marked")));
+        assert_eq!(by_corner("1998-07-15", &r, &engine(), 1800.0, false), Some(("7 15 '98".into(), "marked")));
         // You confirmed a different date than the brightened copy read: the existing "check" path (a ?).
-        assert_eq!(label("1998-07-16", &r, &engine(), 1800.0, true), Some(("? 7 16 '98".into(), "check")));
+        assert_eq!(by_corner("1998-07-16", &r, &engine(), 1800.0, true), Some(("? 7 16 '98".into(), "check")));
     }
 
     #[test]
@@ -540,6 +632,60 @@ mod tests {
         assert_eq!(rows[2], vec!["crops/a.png", "7 16 '98", "C:\\x, y.jpg"]);
         assert!(upsert_row(&dir, "crops/a.png", None).unwrap());
         assert_eq!(parse_csv(&std::fs::read_to_string(dir.join(CSV)).unwrap()).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stamp_the_finder_found_is_not_called_marked_even_though_its_corner_is_custom() {
+        // the engine gives the finder's boxes the same corner as a box you drew
+        let r = reading("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom");
+        assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false, false), Some(("7 15 '98".into(), "read")));
+        assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false, true), Some(("7 15 '98".into(), "marked")));
+        // and it is held to the same "loose" test as any box the app found; a box you drew is not
+        let tall = reading_box("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom", 400, 100, 0);
+        assert_eq!(label("1998-07-15", &tall, &engine(), 1800.0, false, false), Some(("? 7 15 '98".into(), "loose")));
+        assert_eq!(label("1998-07-15", &tall, &engine(), 1800.0, false, true), Some(("7 15 '98".into(), "marked")));
+    }
+
+    #[test]
+    fn the_finder_learns_from_your_box_even_when_the_date_had_to_be_typed() {
+        let best = reading("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom");
+        let m = mark((900, 1000, 300, 90), Some((0, 0, 60, 10)));
+        // the date matched and the row came from your box: the tight row, and it is yours
+        assert_eq!(choose_box(Some(&best), "marked", true, Some(&m)), Some((best.stamp, 0, "marked".to_string())));
+        // the date had to be typed: the row may be the wrong thing, your box is the truth
+        let (rect, _, how) = choose_box(Some(&best), "check", true, Some(&m)).unwrap();
+        assert_eq!((rect, how.as_str()), (m.drawn, "marked"));
+        // the app found nothing at all, but you drew a box
+        assert_eq!(choose_box(None, "", false, Some(&m)).map(|c| (c.0, c.2)), Some((m.drawn, "marked".to_string())));
+        // no box of yours: what the app found keeps its own kind, and an untrusted one stays untrusted
+        assert_eq!(choose_box(Some(&best), "read", false, None).map(|c| c.2), Some("read".to_string()));
+        assert_eq!(choose_box(Some(&best), "check", false, None).map(|c| c.2), Some("check".to_string()));
+        assert_eq!(choose_box(None, "", false, None), None);
+        // a box the finder found, read to your date, is not yours even though you also drew one elsewhere
+        let elsewhere = mark((5, 5, 50, 20), Some((7, 7, 10, 10)));
+        assert_eq!(choose_box(Some(&best), "read", false, Some(&elsewhere)).map(|c| c.2), Some("read".to_string()));
+    }
+
+    #[test]
+    fn the_latest_box_you_drew_on_each_photo_is_found_in_the_marks_file() {
+        let dir = std::env::temp_dir().join(format!("emberstamp-marks-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = concat!(
+            "{\"at\":1,\"box\":{\"h\":50,\"w\":200,\"x\":10,\"y\":20},\"name\":\"a.jpg\",\"path\":\"C:\\\\scans\\\\a.jpg\",\"read\":null,\"t\":\"mark\",\"turn\":90}\n",
+            "{\"at\":2,\"date\":\"1998-07-15\",\"name\":\"a.jpg\",\"path\":\"C:\\\\scans\\\\a.jpg\",\"t\":\"date\"}\n",
+            "{\"at\":3,\"box\":{\"h\":40,\"w\":220,\"x\":11,\"y\":21},\"name\":\"a.jpg\",\"path\":\"c:/scans/A.jpg\",\"read\":{\"stamp\":{\"h\":10,\"w\":60,\"x\":12,\"y\":22},\"text\":\"7 15 '98\"},\"t\":\"mark\",\"turn\":0}\n",
+            "this is not json but it mentions \"t\":\"mark\"\n",
+        );
+        std::fs::write(marks::path(&dir), text).unwrap();
+        let m = read_marks(&dir);
+        assert_eq!(m.len(), 1, "both lines are the same photo, written two ways");
+        let a = m.get(&path_key("C:\\scans\\a.jpg")).expect("the photo");
+        assert_eq!(a.drawn, Rect::new(11, 21, 220, 40), "the later box wins");
+        assert_eq!(a.found, Some(Rect::new(12, 22, 60, 10)));
+        assert_eq!(a.turn, 0);
+        assert!(read_marks(&dir.join("nowhere")).is_empty(), "no file means no boxes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

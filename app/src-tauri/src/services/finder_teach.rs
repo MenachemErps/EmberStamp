@@ -52,6 +52,11 @@ const MAX_FILE: u64 = 300 * 1024 * 1024;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
+/// Where the run is, and how the last one ended. The window only hears the events while the Settings page is on
+/// screen, and a run takes long enough that you will go and review photos meanwhile; these are what it asks for
+/// when it comes back.
+static LAST_PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+static LAST_FINISHED: Mutex<Option<Finished>> = Mutex::new(None);
 
 /// True while a finder run is going.
 pub fn running() -> bool {
@@ -61,6 +66,13 @@ pub fn running() -> bool {
 /// Ask the run to stop (the Python program is ended; nothing is changed).
 pub fn stop() {
     CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// The window has shown how the last run ended; forget it.
+pub fn dismiss() {
+    if let Ok(mut g) = LAST_FINISHED.lock() {
+        *g = None;
+    }
 }
 
 /// Clears `RUNNING` when dropped - also if the run panics.
@@ -395,6 +407,10 @@ pub struct Status {
     /// Why a run cannot start yet (`None` = it can).
     pub ready: Option<String>,
     pub running: bool,
+    /// Where a run in progress is (for a window that came back to Settings part-way through).
+    pub progress: Option<Progress>,
+    /// How the last run ended, until the window dismisses it.
+    pub last_finished: Option<Finished>,
     pub finders: Vec<FinderInfo>,
 }
 
@@ -453,7 +469,7 @@ fn readiness(c: &boxes::Counts) -> Option<String> {
     }
     if c.train < MIN_TRAIN || c.held < MIN_HELD {
         return Some(format!(
-            "Not enough yet: at least {MIN_TRAIN} photos to practise on and {MIN_HELD} to test with are needed (fewer test photos cannot tell a real improvement from luck), and there are {} and {}. Only boxes that were marked or found and read to the date you confirmed are used.",
+            "Not enough yet: at least {MIN_TRAIN} photos to practise on and {MIN_HELD} to test with are needed (fewer test photos cannot tell a real improvement from luck), and there are {} and {}. Only boxes you drew, and boxes the app found and read to the date you confirmed, are used.",
             c.train, c.held
         ));
     }
@@ -496,6 +512,8 @@ pub fn status(app: &AppHandle) -> Status {
         ready: readiness(&c),
         counts: counts_of(&c),
         running: running(),
+        progress: LAST_PROGRESS.lock().ok().and_then(|g| g.clone()),
+        last_finished: LAST_FINISHED.lock().ok().and_then(|g| g.clone()),
         finders,
     }
 }
@@ -526,6 +544,12 @@ pub fn start(app: &AppHandle, from_original: bool) -> Result<(), String> {
         return Err(msg);
     }
     CANCEL.store(false, Ordering::SeqCst);
+    if let Ok(mut g) = LAST_FINISHED.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = LAST_PROGRESS.lock() {
+        *g = None;
+    }
     let app2 = app.clone();
     std::thread::spawn(move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&app2, dirs, from_original)));
@@ -533,6 +557,14 @@ pub fn start(app: &AppHandle, from_original: bool) -> Result<(), String> {
             Ok(f) => f,
             Err(_) => fail("The finder run stopped unexpectedly. Nothing was changed."),
         };
+        // kept for a window that was not looking, and set before the run counts as over so nobody sees one without
+        // the other
+        if let Ok(mut g) = LAST_PROGRESS.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = LAST_FINISHED.lock() {
+            *g = Some(fin.clone());
+        }
         // free for the next run before the window hears that this one is over
         drop(busy);
         let _ = app2.emit("finder-finished", &fin);
@@ -571,8 +603,9 @@ fn python_says(prog: &str, args: &[String], code: &str) -> Option<String> {
 
 /// Python 3 with everything the script needs, or a message saying what is missing and how to get it.
 fn find_python() -> Result<Interpreter, String> {
+    // `py` exists only when Python was really installed; Windows' own `python` can be a stub that opens the Store.
     let candidates: [(&str, Vec<String>); 3] =
-        [("python", vec![]), ("py", vec!["-3".to_string()]), ("python3", vec![])];
+        [("py", vec!["-3".to_string()]), ("python", vec![]), ("python3", vec![])];
     let mut found: Option<Interpreter> = None;
     for (prog, args) in candidates.iter() {
         if python_says(prog, args, "import sys; print(sys.version_info[0])").as_deref() == Some("3") {
@@ -649,6 +682,9 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
     let root = root_of(&state.config_dir);
     let started = Instant::now();
     let say = |p: Progress| {
+        if let Ok(mut g) = LAST_PROGRESS.lock() {
+            *g = Some(p.clone());
+        }
         let _ = app.emit("finder-progress", &p);
     };
     say(Progress { stage: "check".to_string(), message: "Checking Python and the libraries it needs".to_string(), ..Default::default() });
@@ -697,6 +733,8 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
         cmd.arg(d);
     }
     cmd.arg("--out").arg(&run_dir).arg("--machine");
+    // Ultralytics writes a runs/ folder in the working directory; that must be ours, not wherever the app was started.
+    cmd.current_dir(&run_dir);
     if let Some(p) = &base_pt {
         cmd.arg("--base").arg(p);
     }
@@ -1027,6 +1065,15 @@ mod tests {
         assert_eq!(marker("  5%|## | 3/60 00:12\r 6%|## | 4/60\r@@EPOCH 3 60 0.5000"), Some(("EPOCH", "3 60 0.5000")));
         assert_eq!(marker("@@ERROR Not enough yet"), Some(("ERROR", "Not enough yet")));
         assert_eq!(marker("just some output"), None);
+    }
+
+    #[test]
+    fn what_the_window_missed_is_kept_until_it_is_dismissed() {
+        let fin = Finished { ok: true, improved: true, ..Default::default() };
+        *LAST_FINISHED.lock().unwrap() = Some(fin);
+        assert!(LAST_FINISHED.lock().unwrap().as_ref().map_or(false, |f| f.improved));
+        dismiss();
+        assert!(LAST_FINISHED.lock().unwrap().is_none());
     }
 
     #[test]

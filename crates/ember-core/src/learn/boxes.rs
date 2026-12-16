@@ -5,7 +5,7 @@
 //! cut from is written here too, in full-photo pixels, with the photo's size (so the box still means the same
 //! thing if the photo is later shrunk for training) and how the box was found:
 //!
-//! * `marked` - you drew a box round the stamp and confirmed the date it read: the most valuable kind;
+//! * `marked` - you drew a box round the stamp (even if you then had to type the date): the most valuable kind;
 //! * `read` / `enhanced` - the app found the stamp itself and read the date you confirmed;
 //! * `loose` / `check` - the box is probably not tight round the stamp, or you typed a different date than it
 //!   read (so it may have boxed the wrong place). Kept, but left out of training until looked at.
@@ -17,6 +17,7 @@
 use super::data::{self, parse_csv};
 use super::registry;
 use crate::model::Rect;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "boxes.csv";
@@ -171,7 +172,7 @@ pub struct Counts {
 /// Count the usable boxes in `dirs` (a photo listed in two folders counts once).
 pub fn count(dirs: &[PathBuf]) -> Counts {
     let mut c = Counts::default();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for d in dirs {
         let Ok(rows) = read(d) else { continue };
         if d.join(FILE).is_file() {
@@ -179,10 +180,9 @@ pub fn count(dirs: &[PathBuf]) -> Counts {
         }
         for r in rows {
             let key = r.photo.trim().replace('\\', "/").to_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 continue;
             }
-            seen.push(key);
             c.rows += 1;
             if !r.valid() || !r.trusted() {
                 continue;

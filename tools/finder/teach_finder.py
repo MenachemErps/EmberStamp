@@ -4,7 +4,7 @@ teach_finder.py - teach the stamp finder (the YOLO model that says WHERE the sta
 
 Emberstamp writes boxes.csv next to labels.csv in its teaching folder: for every photo you confirm, where on the
 whole photo the stamp is. This script turns those boxes into a training set, fine-tunes the finder from where it
-is now (it never starts from scratch), tests the old and the new finder on the same photos neither trained on, and
+is now (it never starts from scratch), tests the old and the new finder on photos neither trained on, and
 only writes finder.onnx when the new one is clearly better.
 
     python teach_finder.py "<teaching folder>"
@@ -26,11 +26,15 @@ What it reads and writes:
       result.json         the same numbers, for the app
       finder.onnx         only when the new finder is clearly better than the old one (see BETTER_MAP50 below)
 
-Which photos are kept aside to test with is decided by the photo's file name with the same fixed formula the app
-uses for the reader (one photo in five), so the two never disagree and adding photos never moves one across.
+Three groups of photos, chosen by a fixed formula on the photo's file name (so adding photos never moves one across):
+  * test  - one photo in five. Never used for anything but the final before/after score. Same photos the app
+            keeps aside for the reader.
+  * tune  - about one in seven of the rest. Only used to pick the best round and to stop early.
+  * train - everything else.
+The best round is chosen on the tune photos, not the test photos, so the final score is not flattered by the choice.
 
-Only boxes the app is sure of are used: ones you drew (marked) and ones where it read the date you confirmed (read,
-enhanced). Boxes marked loose or check are left out unless you pass --all-kinds.
+Only boxes the app is sure of are used: ones that were marked (by you, with M) and ones where the app found the stamp and
+read the date you confirmed. Boxes marked loose or check are left out unless you pass --all-kinds.
 
 The finder is Will Pike's YOLO model (AGPL-3.0, see docs/THIRD-PARTY.md). A copy you fine-tune is still under that
 licence; keeping it for your own use is fine.
@@ -49,11 +53,18 @@ HF_REPO = "pike00/yolo-date-stamp-detector"
 TRUSTED = {"marked", "read", "enhanced"}
 MAX_SIDE = 1280          # photos are shrunk to this long side for training (the finder looks at 640 anyway)
 # A test set of ten photos cannot tell a real gain from luck (one photo is 10%), so a run needs a few more.
+# MIN_TRAIN counts the train and tune photos together (the app counts them together too).
 MIN_TRAIN, MIN_TEST = 60, 20
+MIN_TUNE = 5             # fewer than this and there is nothing to pick the best round with
 # The new finder only replaces the old one when it is clearly better on photos neither trained on:
 BETTER_MAP50 = 0.01      # mAP@0.5 must go up by at least this much ...
-RECALL_SLACK = 0.01      # ... the share of stamps found may not drop by more than this ...
-PRECISION_SLACK = 0.03   # ... and the share of its boxes that are right may not drop by more than this
+RECALL_SLACK = 0.01      # ... the share of stamps it finds (at the app's confidence) may not drop by more than this ...
+EXTRA_SLACK = 0.10       # ... and the boxes per photo that are NOT on a stamp may not rise by more than this
+PRECISION_SLACK = 0.03   # (used instead of EXTRA_SLACK only when the app's way of counting could not be run)
+APP_CONF = 0.30          # boxes below this confidence are ignored by the app (ember_core::finder::CONF_MIN)
+APP_MAX_BOXES = 3        # and it keeps at most this many per photo (ember_core::finder MAX_DETECTIONS)
+MATCH_IOU = 0.5          # a box counts as on the stamp when it overlaps yours at least this much
+SIDES = ("train", "tune", "test")
 
 MACHINE = False          # --machine: print @@ lines the app reads for its progress bar
 
@@ -87,7 +98,15 @@ def photo_key(photo: str) -> str:
 
 
 def is_test_photo(photo: str) -> bool:
+    """One photo in five - exactly ember_core::learn::data::is_held_out."""
     return fnv1a64(photo_key(photo)) % 5 == 0
+
+
+def base_side(photo: str) -> str:
+    k = fnv1a64(photo_key(photo))
+    if k % 5 == 0:
+        return "test"
+    return "tune" if (k // 5) % 7 == 0 else "train"
 
 
 # ------------------------------------------------------------------------------------------ reading boxes.csv
@@ -137,8 +156,20 @@ def out_name(photo: str) -> str:
 
 # ------------------------------------------------------------------------------------------ the training set
 
+def assign_sides(photos):
+    """train / tune / test for each photo, by the fixed formula - with a few photos moved from train to tune when
+    the formula gave too few (a small set), so the choice of best round always has something to go on."""
+    sides = {p: base_side(p) for p in photos}
+    tune = [p for p in photos if sides[p] == "tune"]
+    if len(tune) < MIN_TUNE:
+        spare = sorted((p for p in photos if sides[p] == "train"), key=lambda p: fnv1a64(photo_key(p)) // 5)
+        for p in spare[:MIN_TUNE - len(tune)]:
+            sides[p] = "tune"
+    return sides
+
+
 def build_dataset(folders, out: Path, all_kinds: bool):
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     seen, chosen, left_out = set(), [], []
     found_any = False
@@ -168,13 +199,20 @@ def build_dataset(folders, out: Path, all_kinds: bool):
             "open - then run this again.")
 
     ds = out / "dataset"
-    for sub in ("images/train", "images/val", "labels/train", "labels/val"):
-        (ds / sub).mkdir(parents=True, exist_ok=True)
-    n = {"train": 0, "val": 0}
+    # an earlier version of this script used images/val: nothing may be left behind in it
+    for old in ("images/val", "labels/val"):
+        shutil.rmtree(ds / old, ignore_errors=True)
+    for side in SIDES:
+        (ds / "images" / side).mkdir(parents=True, exist_ok=True)
+        (ds / "labels" / side).mkdir(parents=True, exist_ok=True)
+
+    sides = assign_sides([r["photo"] for r in chosen])
+    n = {s: 0 for s in SIDES}
+    kept = {s: set() for s in SIDES}
     marked = 0
     for i, r in enumerate(chosen, 1):
         name = Path(r["photo"]).name
-        side = "val" if is_test_photo(r["photo"]) else "train"
+        side = sides[r["photo"]]
         stem = out_name(r["photo"])
         img_path = ds / "images" / side / f"{stem}.jpg"
         lbl_path = ds / "labels" / side / f"{stem}.txt"
@@ -201,6 +239,7 @@ def build_dataset(folders, out: Path, all_kinds: bool):
         cx, cy = (r["x"] + r["w"] / 2) / W, (r["y"] + r["h"] / 2) / H
         lbl_path.write_text(f"0 {cx:.6f} {cy:.6f} {r['w'] / W:.6f} {r['h'] / H:.6f}\n", encoding="utf-8")
         n[side] += 1
+        kept[side].add(stem)
         marked += r["how"] == "marked"
         if i % 25 == 0 or i == len(chosen):
             if MACHINE:
@@ -209,13 +248,15 @@ def build_dataset(folders, out: Path, all_kinds: bool):
                 print(f"  prepared {i} of {len(chosen)} photos", end="\r")
     if not MACHINE:
         print()
-    # remove pictures of photos that are no longer in the set (a date cleared since the last run)
-    keep = {out_name(r["photo"]) for r in chosen}
-    for side in ("train", "val"):
+    # Remove what no longer belongs: a photo whose date was cleared, or that moved from one group to another since
+    # the last run (a copy in the wrong group would be trained on AND tested on).
+    for side in SIDES:
         for p in (ds / "images" / side).glob("*.jpg"):
-            if p.stem not in keep:
+            if p.stem not in kept[side]:
                 p.unlink(missing_ok=True)
-                (ds / "labels" / side / f"{p.stem}.txt").unlink(missing_ok=True)
+        for p in (ds / "labels" / side).glob("*.txt"):
+            if p.stem not in kept[side]:
+                p.unlink(missing_ok=True)
 
     # Ultralytics keeps a cache of the labels and trusts it when the file SIZES are unchanged. A box moved by a few
     # pixels writes the same number of characters, so without this the old box would be trained on.
@@ -223,10 +264,11 @@ def build_dataset(folders, out: Path, all_kinds: bool):
         cache.unlink(missing_ok=True)
 
     (ds / "data.yaml").write_text(
-        f"path: {ds.resolve().as_posix()}\ntrain: images/train\nval: images/val\nnames:\n  0: date_stamp\n", encoding="utf-8")
+        f"path: {ds.resolve().as_posix()}\ntrain: images/train\nval: images/tune\ntest: images/test\n"
+        f"names:\n  0: date_stamp\n", encoding="utf-8")
     (out / "left_out.txt").write_text("\n".join(left_out) + ("\n" if left_out else ""), encoding="utf-8")
-    print(f"Training set: {n['train']} photos to practise on, {n['val']} kept aside to test with "
-          f"({marked} marked by hand or by the finder). {len(left_out)} left out - reasons in {out / 'left_out.txt'}")
+    print(f"Training set: {n['train']} photos to practise on, {n['tune']} to pick the best round with, {n['test']} kept "
+          f"aside to test with ({marked} marked). {len(left_out)} left out - reasons in {out / 'left_out.txt'}")
     return ds / "data.yaml", n
 
 
@@ -247,10 +289,85 @@ def base_weights(arg):
     return Path(hf_hub_download(HF_REPO, files[0]))
 
 
-def score(weights, data_yaml, imgsz, batch):
+def read_truth(label_file: Path):
+    """The real boxes of one photo: (centre x, centre y, width, height) as fractions of the photo."""
+    out = []
+    try:
+        for line in label_file.read_text(encoding="utf-8").splitlines():
+            p = line.split()
+            if len(p) >= 5:
+                out.append(tuple(float(v) for v in p[1:5]))
+    except OSError:
+        pass
+    return out
+
+
+def iou_xywh(a, b) -> float:
+    ax1, ay1, ax2, ay2 = a[0] - a[2] / 2, a[1] - a[3] / 2, a[0] + a[2] / 2, a[1] + a[3] / 2
+    bx1, by1, bx2, by2 = b[0] - b[2] / 2, b[1] - b[3] / 2, b[0] + b[2] / 2, b[1] + b[3] / 2
+    iw = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    ih = max(0.0, min(ay2, by2) - max(ay1, by1))
+    inter = iw * ih
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / union if union > 0 else 0.0
+
+
+def match_boxes(truth, preds, thr: float = MATCH_IOU):
+    """(found, missed, extra) for one photo: each real box takes the best-overlapping unused predicted box."""
+    used = set()
+    found = 0
+    for t in truth:
+        best, best_iou = None, thr
+        for j, p in enumerate(preds):
+            if j in used:
+                continue
+            v = iou_xywh(t, p)
+            if v >= best_iou:
+                best, best_iou = j, v
+        if best is not None:
+            used.add(best)
+            found += 1
+    return found, len(truth) - found, len(preds) - len(used)
+
+
+def app_metrics(weights, side_dir: Path, imgsz: int):
+    """What the app would do with this finder on these photos: boxes at the app's confidence (0.30 or more, at most
+    three per photo), each matched to your real box. 'found' is the share of real stamps found; 'extra' is the
+    number of boxes per photo that are NOT on a stamp. Ultralytics' own precision and recall are taken at whatever
+    confidence suits the model best, which is not the one the app uses."""
     from ultralytics import YOLO
-    m = YOLO(str(weights)).val(data=str(data_yaml), imgsz=imgsz, batch=batch, workers=0, plots=False, verbose=False)
-    return {"map50": float(m.box.map50), "map": float(m.box.map), "precision": float(m.box.mp), "recall": float(m.box.mr)}
+    model = YOLO(str(weights))
+    labels_dir = side_dir.parent.parent / "labels" / side_dir.name
+    found = missed = extra = photos = 0
+    for img in sorted(side_dir.glob("*.jpg")):
+        truth = read_truth(labels_dir / f"{img.stem}.txt")
+        if not truth:
+            continue
+        res = model.predict(str(img), imgsz=imgsz, conf=APP_CONF, iou=0.5, max_det=APP_MAX_BOXES, verbose=False)[0]
+        preds = [tuple(b) for b in res.boxes.xywhn.tolist()]
+        f, m, e = match_boxes(truth, preds)
+        found, missed, extra, photos = found + f, missed + m, extra + e, photos + 1
+    if photos == 0:
+        return None
+    total = found + missed
+    return {"found": found / total if total else 0.0, "extra": extra / photos}
+
+
+def score(weights, data_yaml, imgsz, batch, out: Path, name: str):
+    """mAP on the test photos, and - when it can be done - the app's own way of counting."""
+    from ultralytics import YOLO
+    m = YOLO(str(weights)).val(data=str(data_yaml), split="test", imgsz=imgsz, batch=batch, workers=0, plots=False,
+                               verbose=False, project=str(out), name=name, exist_ok=True)
+    r = {"map50": float(m.box.map50), "map": float(m.box.map), "precision": float(m.box.mp),
+         "recall": float(m.box.mr), "extra": 0.0, "app": False}
+    try:
+        a = app_metrics(weights, Path(data_yaml).parent / "images" / "test", imgsz)
+    except Exception as e:  # a courtesy number: never worth losing the run over
+        print(f"could not count boxes the way the app does ({e!r}); using the model's own precision and recall", flush=True)
+        a = None
+    if a:
+        r["recall"], r["extra"], r["app"] = a["found"], a["extra"], True
+    return r
 
 
 def export_onnx(weights, imgsz):
@@ -274,7 +391,51 @@ def export_onnx(weights, imgsz):
 
 
 def metrics_line(m):
-    return {k: round(float(v), 4) for k, v in m.items()}
+    return {k: round(float(v), 4) for k, v in m.items() if k != "app"}
+
+
+def batch_sizes(first: int):
+    """The batch size to try, then smaller ones if the graphics card runs out of memory."""
+    out = []
+    for b in (first, 4, 2):
+        if 1 <= b <= first and b not in out:
+            out.append(b)
+    return out
+
+
+def is_out_of_memory(e: Exception) -> bool:
+    t = str(e).lower()
+    return "out of memory" in t or "cuda error: out of memory" in t
+
+
+def teach(base: Path, data_yaml: Path, out: Path, a):
+    from ultralytics import YOLO
+    sizes = batch_sizes(a.batch)
+    for k, b in enumerate(sizes):
+        try:
+            model = YOLO(str(base))
+            if MACHINE:
+                model.add_callback("on_fit_epoch_end", epoch_callback)
+            model.train(
+                data=str(data_yaml), epochs=a.epochs, imgsz=a.imgsz, batch=b, workers=0,
+                project=str(out), name="train", exist_ok=True, patience=15, seed=0,
+                # optimizer="auto" would pick its own learning rate and ignore lr0; fine-tuning needs a small, known one
+                optimizer="AdamW", lr0=0.0005, lrf=0.1, warmup_epochs=1, close_mosaic=5, mosaic=0.5,
+                # a stamp is never mirrored or tilted on a print, so the picture is not either
+                fliplr=0.0, flipud=0.0, degrees=0.0, plots=False,
+            )
+            return
+        except Exception as e:
+            if is_out_of_memory(e) and k + 1 < len(sizes):
+                print(f"Out of memory at {b} photos at a time; trying {sizes[k + 1]}.", flush=True)
+                try:
+                    import torch
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                shutil.rmtree(out / "train", ignore_errors=True)
+                continue
+            raise
 
 
 def main():
@@ -318,23 +479,28 @@ def main():
     if not MACHINE:
         print("Building the training set ...")
     data_yaml, n = build_dataset(folders, out, a.all_kinds)
-    if n["train"] < MIN_TRAIN or n["val"] < MIN_TEST:
+    if n["train"] + n["tune"] < MIN_TRAIN or n["test"] < MIN_TEST:
         die(f"Not enough yet: at least {MIN_TRAIN} photos to practise on and {MIN_TEST} to test with are needed "
-            f"(there are {n['train']} and {n['val']}). Confirm more photos and run again.")
+            f"(there are {n['train'] + n['tune']} and {n['test']}). Confirm more photos and run again.")
     if a.prepare_only:
         print(f"Done. Look through {out / 'dataset'} if you like; run again without --prepare-only to train.")
         return
 
-    from ultralytics import YOLO
-
-    base = base_weights(a.base)
+    try:
+        base = base_weights(a.base)
+    except SystemExit:
+        raise
+    except Exception as e:
+        die(f"Could not get Will Pike's finder from Hugging Face ({type(e).__name__}: {e}). "
+            f"Check the internet connection and try again.")
     say("STAGE", "baseline|Testing the finder you have now")
     print("Testing the finder you have now on the test photos ...", flush=True)
-    before = score(base, data_yaml, a.imgsz, a.batch)
+    before = score(base, data_yaml, a.imgsz, a.batch, out, "test_before")
 
     say("STAGE", "train|Teaching the finder")
     last = out / "train" / "weights" / "last.pt"
     if a.resume and last.is_file():
+        from ultralytics import YOLO
         print(f"Carrying on from {last}", flush=True)
         model = YOLO(str(last))
         if MACHINE:
@@ -343,37 +509,33 @@ def main():
     else:
         print(f"Teaching for up to {a.epochs} rounds (it stops early when it stops getting better). "
               f"last.pt is saved after every round, so you can stop with Ctrl+C and use --resume.", flush=True)
-        model = YOLO(str(base))
-        if MACHINE:
-            model.add_callback("on_fit_epoch_end", epoch_callback)
-        model.train(
-            data=str(data_yaml), epochs=a.epochs, imgsz=a.imgsz, batch=a.batch, workers=0,
-            project=str(out), name="train", exist_ok=True, patience=15, seed=0,
-            # optimizer="auto" would pick its own learning rate and ignore lr0; fine-tuning needs a small, known one
-            optimizer="AdamW", lr0=0.0005, lrf=0.1, warmup_epochs=1, close_mosaic=5, mosaic=0.5,
-            # a stamp is never mirrored or tilted on a print, so the picture is not either
-            fliplr=0.0, flipud=0.0, degrees=0.0, plots=False,
-        )
+        teach(base, data_yaml, out, a)
     best = out / "train" / "weights" / "best.pt"
     if not best.is_file():
         die(f"Training ended without {best}; nothing was changed.")
     say("STAGE", "final|Testing the new finder")
     print("Testing the new finder on the same test photos ...", flush=True)
-    after = score(best, data_yaml, a.imgsz, a.batch)
+    after = score(best, data_yaml, a.imgsz, a.batch, out, "test_after")
 
-    better = (after["map50"] >= before["map50"] + BETTER_MAP50
-              and after["recall"] >= before["recall"] - RECALL_SLACK
-              and after["precision"] >= before["precision"] - PRECISION_SLACK)
+    if before["app"] and after["app"]:
+        safe = after["recall"] >= before["recall"] - RECALL_SLACK and after["extra"] <= before["extra"] + EXTRA_SLACK
+    else:
+        safe = after["recall"] >= before["recall"] - RECALL_SLACK and after["precision"] >= before["precision"] - PRECISION_SLACK
+    better = after["map50"] >= before["map50"] + BETTER_MAP50 and safe
     verdict = ("The new finder is clearly better on the test photos." if better else
                "The new finder is NOT clearly better on the test photos, so no finder.onnx was written and nothing changes. "
                "More photos with boxes you drew (M in Review) usually help most.")
+    rows = ["map50", "map", "precision", "recall"] + (["extra"] if before["app"] and after["app"] else [])
     lines = [
-        f"Test photos: {n['val']} (never trained on). Practice photos: {n['train']}.",
+        f"Test photos: {n['test']} (never trained on, never used to pick a round). "
+        f"Practice photos: {n['train']}, tuning photos: {n['tune']}.",
         "                 before    after",
-        *(f"{k:<16} {before[k]:7.3f}  {after[k]:7.3f}" for k in ("map50", "map", "precision", "recall")),
+        *(f"{k:<16} {before[k]:7.3f}  {after[k]:7.3f}" for k in rows),
+        "(recall and extra are at the app's own settings: confidence 0.30 or more, at most 3 boxes; "
+        "extra = boxes per photo that are not on a stamp)" if "extra" in rows else
+        "(the app's own way of counting could not be run, so precision and recall are Ultralytics' own)",
         "",
         verdict,
-        "(The best round is picked on these same test photos, so treat a small gain with care.)",
     ]
     report = "\n".join(lines) + "\n"
     (out / "report.txt").write_text(report, encoding="utf-8")
@@ -394,7 +556,7 @@ def main():
             export_error = str(e)
             print(export_error, flush=True)
     (out / "result.json").write_text(json.dumps({
-        "trainPhotos": n["train"], "testPhotos": n["val"],
+        "trainPhotos": n["train"] + n["tune"], "tunePhotos": n["tune"], "testPhotos": n["test"],
         "before": metrics_line(before), "after": metrics_line(after),
         "better": bool(better), "onnx": wrote, "exportError": export_error, "base": str(base),
         "minutes": round((time.time() - started) / 60, 1), "message": verdict,
@@ -417,4 +579,12 @@ def epoch_callback(trainer):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except Exception as e:  # tell the app what went wrong in words, not just a traceback
+        import traceback
+        traceback.print_exc()
+        say("ERROR", f"The finder run failed: {type(e).__name__}: {e}")
+        sys.exit(1)

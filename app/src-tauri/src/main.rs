@@ -72,6 +72,7 @@ fn main() {
             commands::finder::finder_status,
             commands::finder::finder_start,
             commands::finder::finder_stop,
+            commands::finder::finder_dismiss,
             commands::finder::finder_use,
             commands::finder::finder_delete,
             commands::finder::finder_import,

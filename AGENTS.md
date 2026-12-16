@@ -25,6 +25,9 @@ in `app/src`. The README's *Project layout* lists every module.
 * **No literal URLs in files.** The push tooling rewrites scheme-colon-slash-slash-host text to
   `<scrubbed-url-domain>`. Build URLs from parts (`services::ai::endpoint`, `tools/dev.mjs`) and
   check pushed files' blob SHAs against local ones.
+* **`Corner::Custom` does not mean "you drew it".** The engine gives the boxes the finder located the same corner as boxes
+  drawn in Review. To know whether the user drew a box, use `marks.jsonl` (`services/marks.rs`), as `services/training.rs`
+  does; never the corner.
 * **The built-in stamp finder is always the default.** A finder the user taught is optional, is only
   installed after it loads and runs (`finder::install_override`), and never replaces the built-in one
   for a photo it fails on. See `docs/FINDER.md`.
