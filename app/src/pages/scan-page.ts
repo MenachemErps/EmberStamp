@@ -179,7 +179,7 @@ export class ScanPage extends LitElement {
             <div class="card"><md-icon>pin</md-icon><div class="title-medium">Reads LED digits</div>
               <div class="body-medium muted">Joins the little dashes, straightens italic digits and matches seven-segment shapes.</div></div>
             <div class="card"><md-icon>fact_check</md-icon><div class="title-medium">You stay in charge</div>
-              <div class="body-medium muted">Anything unsure waits in Review. Originals are never changed; dated copies are saved where you choose.</div></div>
+              <div class="body-medium muted">Anything unsure waits in Review. Your originals are only changed if you choose that on the Save page (a backup is made first); otherwise dated copies are saved where you choose.</div></div>
           </div>`}
     </div>`;
   }
