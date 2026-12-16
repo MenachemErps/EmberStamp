@@ -204,7 +204,8 @@ export class TeachCard extends LitElement {
     }
   }
 
-  private async remove(id: string) {
+  /** Delete a saved reader (asks a second time first). */
+  private async deleteReader(id: string) {
     if (this.sure !== `del:${id}`) {
       this.sure = `del:${id}`;
       return;
@@ -452,7 +453,7 @@ export class TeachCard extends LitElement {
             ${!r.active ? html`<md-text-button ?disabled=${!!this.busy} @click=${() => void this.use(r.id)}>Use this one</md-text-button>` : nothing}
             <md-text-button ?disabled=${!!this.busy} @click=${() => void this.save(r.id)}>Save weights\u2026</md-text-button>
             ${!r.active
-              ? html`<md-text-button @click=${() => void this.remove(r.id)}>${this.sure === `del:${r.id}` ? "Really delete?" : "Delete"}</md-text-button>`
+              ? html`<md-text-button @click=${() => void this.deleteReader(r.id)}>${this.sure === `del:${r.id}` ? "Really delete?" : "Delete"}</md-text-button>`
               : nothing}
           </div>
         </div>`,
