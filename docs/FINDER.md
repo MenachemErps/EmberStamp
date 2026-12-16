@@ -9,12 +9,16 @@ meant to be boring and safe:
 | **Your finder** | A copy of the built-in one that you taught on your own confirmed photos (or an `.onnx` file you loaded) | Only after you teach one and it is clearly better, or you pick it. One click goes back. |
 | **Built-in finder, replaced at build time** | Your finder, committed to the repository as `models/finder.onnx` | Every future build uses it instead of downloading Will Pike's. |
 
-## Teaching your own (Settings > Stamp finder)
+## Teaching your own (Settings > Teaching > 3 · Teach the stamp finder)
 
-1. In **Settings > Teach the reader** turn on **Save stamp crops when I confirm a date** and confirm photos. Each confirm
-   also saves *where on the photo the stamp is* to `boxes.csv` next to `labels.csv`. For photos that are open and were
-   confirmed earlier, press **Save all confirmed now**. Photos confirmed before this existed, and no longer open, have no
-   box: open that folder again and confirm them (or press the button) to give them one.
+Settings > Teaching has three steps, each its own card: **1 · Your confirmed stamps** (keeps what you confirm), **2 · Teach the
+reader** (the part that reads the digits) and **3 · Teach the stamp finder** (the part that locates the stamp on the photo).
+
+1. In **1 · Your confirmed stamps** turn on **Keep a picture of every stamp I confirm** and confirm photos. Each confirm also saves
+   *where on the photo the stamp is* to `boxes.csv` next to `labels.csv`. For photos that are open and were confirmed earlier,
+   press **Add the dates I already confirmed**. Photos confirmed before this existed, and no longer open, have no box: open that
+   folder again and confirm them (or press the button) to give them one. (The reader's card and this one used to have a switch
+   each; it is one setting, and it now lives in step 1 only.)
 2. Which boxes are used:
    * **A box you drew** (Review, **M**) is always used, even when the reader then got the date wrong and you had to type it.
      That is the best lesson there is: it is exactly where the app failed. It also counts when the app found nothing at all.
