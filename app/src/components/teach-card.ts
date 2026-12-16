@@ -24,10 +24,11 @@ function when(secs: number): string {
 }
 
 /**
- * Teach Emberstamp: teach the reader from the stamps you have confirmed. One button. It shows what it has to learn
- * from, runs in the background with a progress bar and a Stop button, tests the new reader on stamps it never trained
- * on, and only switches to it if it is clearly better (with Undo). `compact` is the small offer shown in Review when
- * nothing is left to check.
+ * Teach the reader (step 2 of Settings > Teaching): teach the part that reads the digits from the stamps you have
+ * confirmed. One button. It shows what it has to learn from, runs in the background with a progress bar and a Stop
+ * button, tests the new reader on stamps it never trained on, and only switches to it if it is clearly better (with
+ * Undo). The switch that keeps the stamps lives in step 1, "Your confirmed stamps". `compact` is the small offer shown
+ * in Review when nothing is left to check.
  */
 export class TeachCard extends LitElement {
   static properties = {
@@ -145,35 +146,6 @@ export class TeachCard extends LitElement {
       await api.teachStop();
     } catch (e) {
       this.note = { text: errorText(e), error: true };
-    }
-  }
-
-  private async keep(on: boolean) {
-    if (this.busy) return;
-    this.busy = "Saving";
-    try {
-      store.applySettings(await api.teachKeep(on));
-      await this.refresh();
-    } catch (e) {
-      this.note = { text: errorText(e), error: true };
-    } finally {
-      this.busy = null;
-    }
-  }
-
-  /** Save the stamps of the photos you confirmed before "keep a picture" was on. Reads each of those scans again. */
-  private async addConfirmed() {
-    if (this.busy) return;
-    this.busy = "Adding the dates you already confirmed";
-    this.note = { text: "Cutting out the stamp of every photo you have confirmed - this reads each scan again, so it takes a while\u2026", error: false };
-    try {
-      const r = await api.trainingSaveAll();
-      this.note = { text: r.message, error: false };
-      await this.refresh();
-    } catch (e) {
-      this.note = { text: errorText(e), error: true };
-    } finally {
-      this.busy = null;
     }
   }
 
@@ -303,15 +275,15 @@ export class TeachCard extends LitElement {
     const s = this.status;
     if (this.compact) return s ? this.renderCompact(s) : nothing;
     if (!s) {
-      return html`<div class="card"><h2 class="title-large">Teach Emberstamp</h2><div class="body-medium muted">Loading\u2026</div></div>`;
+      return html`<div class="card"><h2 class="title-large">2 \u00b7 Teach the reader</h2><div class="body-medium muted">Loading\u2026</div></div>`;
     }
     const running = s.running || this.progress !== null;
     return html`<div class="card">
-      <h2 class="title-large">Teach Emberstamp</h2>
+      <h2 class="title-large">2 \u00b7 Teach the reader</h2>
       <div class="body-medium muted">
-        Emberstamp can learn from the dates you confirm, so it reads your photos better next time. It practises on small
-        pictures of your stamps, then is tested on stamps it never saw, and only switches to the new reader if it is clearly
-        better - one click to go back. Everything stays on this PC.
+        The reader is the part of Emberstamp that reads the digits of a stamp once it has been found. It practises on the stamps from step 1,
+        is tested on stamps it never saw, and only switches to the new reader if it is clearly better - one click to go back.
+        Everything stays on this PC.
       </div>
       <div class="stack">
         ${running ? this.renderProgress(this.progress) : this.renderIdle(s)}
@@ -328,23 +300,16 @@ export class TeachCard extends LitElement {
     return html`
       ${!s.enabled
         ? html`<div class="block">
-            <div class="body-large">Keep a picture of every stamp I confirm</div>
+            <div class="body-large">Keeping your confirmed stamps is off</div>
             <div class="body-medium muted">
-              A small picture of the stamp (a few kilobytes) is saved, with the date you confirmed, each time you confirm one.
-              It stays on this PC, only to teach the reader, and you can turn it off at any time.
+              Turn on \u201cKeep a picture of every stamp I confirm\u201d in step 1 above, then confirm some dates. Without it there is nothing new to learn from.
             </div>
-            <div class="r"><md-filled-tonal-button ?disabled=${!!this.busy} @click=${() => void this.keep(true)}>Turn on</md-filled-tonal-button></div>
           </div>`
-        : html`<div class="r body-medium muted">
-            <md-icon>photo_camera</md-icon><span>Keeping a small picture of every stamp you confirm.</span>
-            <md-text-button ?disabled=${!!this.busy} @click=${() => void this.keep(false)}>Turn off</md-text-button>
-            <md-text-button ?disabled=${!!this.busy} title="For photos you confirmed before this was on - reads each of those scans again"
-              @click=${() => void this.addConfirmed()}>Add the dates I already confirmed</md-text-button>
-          </div>`}
+        : nothing}
       <div class="block">
         <div class="body-large">${c.usable} ${c.usable === 1 ? "stamp" : "stamps"} to learn from</div>
         <div class="body-medium muted">
-          ${c.train} to practise on, ${c.held} kept aside to test with${fresh}.${c.unchecked > 0 ? ` ${c.unchecked} still have a ? and are left out until you check them.` : ""}
+          ${c.train} to practise on, ${c.held} kept aside to test with${fresh}.${c.unchecked > 0 ? ` ${c.unchecked} still have a ? and are left out until you check them (step 1).` : ""}
         </div>
         ${c.problems.map((p) => html`<div class="body-small bad">${p}</div>`)}
         ${s.extraFolders.map(
@@ -520,7 +485,7 @@ export class TeachCard extends LitElement {
     if (this.dismissed || s.ready !== null || (s.lastTotal > 0 && s.newSinceLast < 30)) return nothing;
     const fresh = s.lastTotal > 0 ? ` (${s.newSinceLast} new)` : "";
     return html`<div class="compact-box">
-      <div class="body-medium">You have ${s.counts.usable} confirmed stamps${fresh}. Teach Emberstamp from them, so it reads your photos better next time?</div>
+      <div class="body-medium">You have ${s.counts.usable} confirmed stamps${fresh}. Teach the reader from them, so it reads your photos better next time?</div>
       ${this.note ? html`<div class="body-small">${this.note.text}</div>` : nothing}
       <div class="r">
         <md-filled-tonal-button ?disabled=${!!this.busy} @click=${() => void this.start(false)}><md-icon slot="icon">school</md-icon>Teach now</md-filled-tonal-button>

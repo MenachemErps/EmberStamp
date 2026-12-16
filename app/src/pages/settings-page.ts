@@ -16,6 +16,19 @@ type Switchy = HTMLElement & { selected: boolean };
 
 const NO_TRAINING: TrainingSettings = { enabled: false, folder: null };
 
+/** The sections of the page, in order: the id the jump bar scrolls to, and its label. */
+const SECTIONS: Array<[string, string]> = [
+  ["reading", "Reading"],
+  ["teaching", "Teaching"],
+  ["ai", "AI helper"],
+  ["look", "Appearance"],
+  ["help", "Troubleshooting"],
+];
+
+/** Photos can only be from a year in this range (the same bounds the year fields accept). */
+const YEAR_MIN = 1900;
+const YEAR_MAX = 2100;
+
 export class SettingsPage extends LitElement {
   static properties = {
     testing: { state: true },
@@ -29,6 +42,8 @@ export class SettingsPage extends LitElement {
     trainingInfo: { state: true },
     trainingBusy: { state: true },
     trainingNote: { state: true },
+    yearNote: { state: true },
+    showKey: { state: true },
   };
   declare testing: boolean;
   declare testResult: string | null;
@@ -41,6 +56,10 @@ export class SettingsPage extends LitElement {
   declare trainingInfo: TrainingInfo | null;
   declare trainingBusy: boolean;
   declare trainingNote: string | null;
+  /** Why the last year typed was not taken (null = fine). */
+  declare yearNote: string | null;
+  /** The API key is shown as text instead of dots. */
+  declare showKey: boolean;
   private unsub?: () => void;
 
   constructor() {
@@ -56,6 +75,8 @@ export class SettingsPage extends LitElement {
     this.trainingInfo = null;
     this.trainingBusy = false;
     this.trainingNote = null;
+    this.yearNote = null;
+    this.showKey = false;
   }
   connectedCallback() {
     super.connectedCallback();
@@ -77,6 +98,14 @@ export class SettingsPage extends LitElement {
       /* One column: the cards are different heights, so side by side they left big gaps and the
          page looked broken. A column is also easier to read top to bottom. */
       .sections { display: flex; flex-direction: column; gap: 16px; max-width: 820px; margin: 0 auto; padding-bottom: 40px; }
+      .jump { display: flex; gap: 4px; flex-wrap: wrap; margin-left: -12px; }
+      .section-head { padding: 20px 4px 0; }
+      .steps { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+      .step { display: flex; gap: 12px; align-items: flex-start; }
+      .step .n {
+        flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center;
+        background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); font: 500 14px/1 var(--md-ref-typeface-plain);
+      }
       .opt { display: flex; align-items: center; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--md-sys-color-outline-variant); }
       .opt:last-child { border-bottom: 0; }
       .opt .text { flex: 1; min-width: 0; }
@@ -133,6 +162,35 @@ export class SettingsPage extends LitElement {
     if (s) this.save({ ...s, appearance: { ...s.appearance, ...patch } });
   }
 
+  /** Scroll to one of the sections (the jump bar at the top). */
+  private jump(id: string) {
+    this.renderRoot.querySelector<HTMLElement>(`#${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  /** A year typed in the "Years the photos can be from" boxes: taken only when it is a real year and "From" is not after "To". */
+  private setYear(which: "minYear" | "maxYear", field: Valued) {
+    const e = store.settings?.engine;
+    if (!e) return;
+    const n = Math.round(Number(field.value));
+    const back = () => {
+      field.value = String(e[which]);
+    };
+    if (!Number.isFinite(n) || n < YEAR_MIN || n > YEAR_MAX) {
+      this.yearNote = `Choose a year between ${YEAR_MIN} and ${YEAR_MAX}.`;
+      back();
+      return;
+    }
+    const min = which === "minYear" ? n : e.minYear;
+    const max = which === "maxYear" ? n : e.maxYear;
+    if (min > max) {
+      this.yearNote = "\u201cFrom\u201d cannot be after \u201cTo\u201d.";
+      back();
+      return;
+    }
+    this.yearNote = null;
+    this.engine({ [which]: n } as Partial<EngineOptions>);
+  }
+
   private async test() {
     const s = store.settings;
     if (!s) return;
@@ -171,7 +229,7 @@ export class SettingsPage extends LitElement {
     }
   }
 
-  // ---- teaching the reader (stamp crops for train_stamps.py)
+  // ---- teaching, step 1: keep what you confirm (the pictures and boxes both teachers learn from)
   private async refreshTraining() {
     try {
       this.trainingInfo = await api.trainingInfo();
@@ -187,35 +245,29 @@ export class SettingsPage extends LitElement {
     void this.refreshTraining();
   }
 
-  private async chooseTrainingFolder(): Promise<string | null> {
-    const f = await api.pickFolder("Choose a folder for the training crops (labels.csv goes here)");
+  private async chooseTrainingFolder() {
+    const f = await api.pickFolder("Choose a folder for the stamp pictures (labels.csv goes here)");
     if (f) await this.saveTraining({ folder: f });
-    return f;
   }
 
-  private async switchTraining(ev: Event) {
+  /** The one switch. Turning it on with no folder chosen uses the app's own folder, so it is one click. */
+  private async switchKeep(ev: Event) {
     const sw = ev.target as Switchy;
     const on = sw.selected;
-    const t = store.settings?.training ?? NO_TRAINING;
-    if (on && !t.folder) {
-      // Nowhere to save yet: ask first, and stay off if you cancel.
-      const f = await api.pickFolder("Choose a folder for the training crops (labels.csv goes here)");
-      if (!f) {
-        sw.selected = false;
-        return;
-      }
-      await this.saveTraining({ enabled: true, folder: f });
-      this.trainingNote = "On. Every date you confirm now saves its stamp crop to that folder.";
-      return;
+    try {
+      store.applySettings(await api.teachKeep(on));
+      this.trainingNote = on ? "On. Every date you confirm now saves a small picture of its stamp." : null;
+    } catch (e) {
+      sw.selected = !on;
+      this.trainingNote = errorText(e);
     }
-    await this.saveTraining({ enabled: on });
-    this.trainingNote = on ? "On. Every date you confirm now saves its stamp crop to that folder." : null;
+    void this.refreshTraining();
   }
 
   private async saveAllTraining() {
     if (this.trainingBusy) return;
     this.trainingBusy = true;
-    this.trainingNote = "Saving the crop of every confirmed photo - this reads each scan again, so it takes a while\u2026";
+    this.trainingNote = "Cutting out the stamp of every photo you have confirmed - this reads each scan again, so it takes a while\u2026";
     try {
       this.trainingNote = (await api.trainingSaveAll()).message;
     } catch (e) {
@@ -226,42 +278,42 @@ export class SettingsPage extends LitElement {
     }
   }
 
-  private renderTraining(s: Settings) {
+  private renderCollect(s: Settings) {
     const t = s.training ?? NO_TRAINING;
     const info = this.trainingInfo;
     return html`<div class="card">
-      <h2 class="title-large">Teach the reader</h2>
+      <h2 class="title-large">1 \u00b7 Your confirmed stamps</h2>
       <div class="body-medium muted">
-        Save the stamp of every photo you confirm, cut out the way the reader sees it, with its date - in the
-        <code>labels.csv</code> layout <code>train_stamps.py</code> reads. Train with
-        <code>python train_stamps.py --real "&lt;that folder&gt;" --out stampnet_out_v2</code>.
+        Every date you confirm is a lesson. With this on, Emberstamp keeps a small picture of the stamp, the date you confirmed, and where on
+        the photo the stamp was. Steps 2 and 3 learn from these. They stay on this PC, in <code>labels.csv</code> and <code>boxes.csv</code>,
+        and your scans are only read.
       </div>
       <div class="opt">
         <div class="text">
-          <div class="body-large">Save stamp crops when I confirm a date</div>
-          <div class="body-medium muted">Off by default. Runs in the background; your scans are only read. A crop the app cannot be sure about (for example you typed a different date than the reader read, and did not draw the box) is held back until you look at it here: you see the picture, fix the text if needed, and press <b>Looks right</b>.</div>
+          <div class="body-large">Keep a picture of every stamp I confirm</div>
+          <div class="body-medium muted">Off by default. Runs in the background. A picture the app cannot be sure about (for example you typed a different date than the reader read, and did not draw the box) is held back until you look at it below.</div>
         </div>
-        <md-switch ?selected=${t.enabled} @change=${(ev: Event) => void this.switchTraining(ev)}></md-switch>
+        <md-switch ?selected=${t.enabled} @change=${(ev: Event) => void this.switchKeep(ev)}></md-switch>
       </div>
       <div class="opt">
         <div class="text">
-          <div class="body-large">Folder</div>
-          <div class="body-medium muted">${t.folder ? html`<code>${t.folder}</code>` : "Not chosen yet."}
+          <div class="body-large">Saved in</div>
+          <div class="body-medium muted">${t.folder ? html`<code>${t.folder}</code>` : "Not chosen yet - turning the switch on uses the app's own folder."}
             Rows already in its labels.csv (your older crops) are kept.</div>
         </div>
-        <md-outlined-button @click=${() => void this.chooseTrainingFolder()}><md-icon slot="icon">folder_open</md-icon>Choose</md-outlined-button>
+        <md-outlined-button @click=${() => void this.chooseTrainingFolder()}><md-icon slot="icon">folder_open</md-icon>Choose\u2026</md-outlined-button>
       </div>
       <div class="row" style="padding-top:12px">
         <md-outlined-button ?disabled=${!t.enabled || !t.folder || this.trainingBusy} @click=${() => void this.saveAllTraining()}
-          title="For photos you confirmed before switching this on">
-          <md-icon slot="icon">library_add</md-icon>Save all confirmed now
+          title="For photos you confirmed before this was on and that are still open in the app - reads each of those scans again">
+          <md-icon slot="icon">library_add</md-icon>Add the dates I already confirmed
         </md-outlined-button>
         ${t.folder ? html`<md-text-button @click=${() => void api.reveal(t.folder ?? "").catch((e) => store.fail(e))}>Open folder</md-text-button>` : nothing}
         ${this.trainingBusy ? html`<md-circular-progress indeterminate style="--md-circular-progress-size:24px"></md-circular-progress>` : nothing}
       </div>
       ${this.trainingNote ? html`<div class="body-medium" style="padding-top:8px">${this.trainingNote}</div>` : nothing}
       ${info && info.folder
-        ? html`<div class="body-medium muted" style="padding-top:8px">labels.csv has ${info.rows} stamp${info.rows === 1 ? "" : "s"}${info.unsure ? `, ${info.unsure} need a quick look before they are used to teach` : ""}.</div>`
+        ? html`<div class="body-medium muted" style="padding-top:8px">${info.rows} stamp${info.rows === 1 ? "" : "s"} saved${info.unsure ? `; ${info.unsure} need a quick look before they are used to teach` : ""}.</div>`
         : nothing}
       ${info && info.folder && info.unsure > 0
         ? html`<crop-check .count=${info.unsure} @changed=${() => void this.refreshTraining()}></crop-check>`
@@ -345,6 +397,13 @@ export class SettingsPage extends LitElement {
   }
 
   // ---- building blocks
+  private head(id: string, title: string, sub: string) {
+    return html`<div class="section-head" id=${id}>
+      <div class="headline-small">${title}</div>
+      <div class="body-medium muted">${sub}</div>
+    </div>`;
+  }
+
   private slider(title: string, help: string, value: number, min: number, max: number, step: number, fmt: (v: number) => string, on: (v: number) => void) {
     return html`<div class="opt">
       <div class="text"><div class="body-large">${title}</div><div class="body-medium muted">${help}</div></div>
@@ -381,7 +440,7 @@ export class SettingsPage extends LitElement {
     const li = this.logInfo;
     const mi = this.marksInfo;
     return html`<div class="card">
-      <h2 class="title-large">Troubleshooting</h2>
+      <h2 class="title-large">Log</h2>
       <div class="body-medium muted">Turn logging on, scan or mark a few photos, then copy the log and send it to whoever is helping you. The log never contains your API keys.</div>
       <div class="opt">
         <div class="text">
@@ -406,8 +465,8 @@ export class SettingsPage extends LitElement {
       ${this.logNote ? html`<div class="body-medium" style="padding-top:8px">${this.logNote}</div>` : nothing}
       ${this.logText ? html`<textarea class="logbox" readonly .value=${this.logText}></textarea>` : nothing}
       <div class="body-medium muted" style="padding-top:14px">
-        Teaching data: ${mi ? `${mi.marks} stamp boxes you marked and ${mi.dates} dates you confirmed have been kept` : "not counted yet"}
-        so the app can later be taught where to look on your prints. Only where on which scan - no pictures.
+        Remembered about your work: ${mi ? `${mi.marks} stamp boxes you drew and ${mi.dates} dates you confirmed` : "not counted yet"}
+        - only where on which scan, no pictures. It is what lets Emberstamp learn your stamp spots and tell a box you drew from one it found itself.
         ${mi ? html`<br /><code>${mi.path}</code>` : nothing}
       </div>
     </div>`;
@@ -426,8 +485,14 @@ export class SettingsPage extends LitElement {
       <div class="page-header"><div class="grow"><div class="headline-medium">Settings</div>
         <div class="body-large muted">Changes are saved straight away.</div></div></div>
       <div class="sections">
+        <div class="jump" role="navigation" aria-label="Jump to a section">
+          ${SECTIONS.map(([id, label]) => html`<md-text-button @click=${() => this.jump(id)}>${label}</md-text-button>`)}
+        </div>
+
+        ${this.head("reading", "Reading", "Where Emberstamp looks for the date stamp on a print, and how it reads it.")}
+
         <div class="card">
-          <h2 class="title-large">Where the stamp is</h2>
+          <h2 class="title-large">Stamp spots</h2>
           <div class="body-medium muted">A camera prints its date in the same spot on every photo. Tell the app where, and it reads that exact spot very hard before it looks anywhere else.</div>
           <div class="opt">
             <div class="text"><div class="body-large">Use my spots</div></div>
@@ -484,21 +549,37 @@ export class SettingsPage extends LitElement {
           <div class="opt">
             <div class="text"><div class="body-large">Years the photos can be from</div><div class="body-medium muted">Two-digit years are placed in this range.</div></div>
             <div class="years">
-              <md-outlined-text-field label="From" type="number" .value=${String(e.minYear)}
-                @change=${(ev: Event) => this.engine({ minYear: Number((ev.target as Valued).value) || e.minYear })}></md-outlined-text-field>
-              <md-outlined-text-field label="To" type="number" .value=${String(e.maxYear)}
-                @change=${(ev: Event) => this.engine({ maxYear: Number((ev.target as Valued).value) || e.maxYear })}></md-outlined-text-field>
+              <md-outlined-text-field label="From" type="number" min=${YEAR_MIN} max=${YEAR_MAX} .value=${String(e.minYear)}
+                @change=${(ev: Event) => this.setYear("minYear", ev.target as Valued)}></md-outlined-text-field>
+              <md-outlined-text-field label="To" type="number" min=${YEAR_MIN} max=${YEAR_MAX} .value=${String(e.maxYear)}
+                @change=${(ev: Event) => this.setYear("maxYear", ev.target as Valued)}></md-outlined-text-field>
             </div>
           </div>
+          ${this.yearNote ? html`<div class="body-medium bad" role="status">${this.yearNote}</div>` : nothing}
         </div>
+
+        ${this.head("teaching", "Teaching", "Make Emberstamp better at your photos, from the dates you confirm.")}
+
+        <div class="card">
+          <h2 class="title-large">How teaching works</h2>
+          <div class="body-medium muted">
+            Every date you confirm is a lesson. Emberstamp can use them in three steps, each with its own card below. Nothing changes without
+            you: a new reader or finder is tested on photos it never practised on, and only switches on if it is clearly better - with one click to go back.
+          </div>
+          <div class="steps">
+            <div class="step"><span class="n">1</span><div class="body-medium"><b>Your confirmed stamps</b> - keeps a small picture of each stamp you confirm, and where on the photo it was.</div></div>
+            <div class="step"><span class="n">2</span><div class="body-medium"><b>Teach the reader</b> - teaches the part that reads the digits.</div></div>
+            <div class="step"><span class="n">3</span><div class="body-medium"><b>Teach the stamp finder</b> - teaches the part that finds where the stamp is on the whole photo. Needs more photos, and Python on this PC.</div></div>
+          </div>
+        </div>
+
+        ${this.renderCollect(s)}
 
         <teach-card></teach-card>
 
         <finder-card></finder-card>
 
-        ${this.renderTraining(s)}
-
-        ${this.renderTroubleshooting(s)}
+        ${this.head("ai", "AI helper", "An online model that can read a stamp Emberstamp could not.")}
 
         <div class="card">
           <h2 class="title-large">AI helper</h2>
@@ -522,10 +603,12 @@ export class SettingsPage extends LitElement {
             <md-outlined-text-field label="Model" .value=${a[modelField]}
               supporting-text=${a.provider === "gemini" ? "e.g. gemini-flash-latest" : "e.g. google/gemini-2.5-flash - any vision model id"}
               @change=${(ev: Event) => this.ai({ [modelField]: (ev.target as Valued).value.trim() } as Partial<AiSettings>)}></md-outlined-text-field>
-            <md-outlined-text-field label="API key" type="password" .value=${a[keyField]}
+            <md-outlined-text-field label="API key" type=${this.showKey ? "text" : "password"} .value=${a[keyField]}
               supporting-text=${a.provider === "gemini" ? "Or set GEMINI_API_KEY" : "Or set OPENROUTER_API_KEY"}
               @change=${(ev: Event) => this.ai({ [keyField]: (ev.target as Valued).value.trim() } as Partial<AiSettings>)}>
               <md-icon slot="leading-icon">key</md-icon>
+              <md-icon-button slot="trailing-icon" type="button" title=${this.showKey ? "Hide the key" : "Show the key"}
+                @click=${() => (this.showKey = !this.showKey)}><md-icon>${this.showKey ? "visibility_off" : "visibility"}</md-icon></md-icon-button>
             </md-outlined-text-field>
             <div class="row">
               <md-outlined-button ?disabled=${this.testing} @click=${this.test}><md-icon slot="icon">network_check</md-icon>Test</md-outlined-button>
@@ -552,6 +635,8 @@ export class SettingsPage extends LitElement {
           </div>
         </div>
 
+        ${this.head("look", "Appearance", "Theme and colour.")}
+
         <div class="card">
           <h2 class="title-large">Look</h2>
           <div class="stack">
@@ -575,6 +660,10 @@ export class SettingsPage extends LitElement {
             </div>
           </div>
         </div>
+
+        ${this.head("help", "Troubleshooting", "If something goes wrong, the log shows what the app saw.")}
+
+        ${this.renderTroubleshooting(s)}
       </div>
     </div>`;
   }

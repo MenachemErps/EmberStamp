@@ -464,7 +464,7 @@ fn counts_of(c: &boxes::Counts) -> BoxCounts {
 fn readiness(c: &boxes::Counts) -> Option<String> {
     if c.folders == 0 {
         return Some(
-            "No stamp boxes have been saved yet. In Settings > Teach the reader turn on \"Save stamp crops when I confirm a date\" and confirm some photos, or press \"Save all confirmed now\" for the photos that are open. Boxes are only saved from then on: photos confirmed before this version have none.".to_string(),
+            "No stamp boxes have been saved yet. In Settings > Teaching, turn on \"Keep a picture of every stamp I confirm\" (step 1) and confirm some photos, or press \"Add the dates I already confirmed\" for the photos that are open. Boxes are only saved from then on: photos confirmed before this version have none.".to_string(),
         );
     }
     if c.train < MIN_TRAIN || c.held < MIN_HELD {
