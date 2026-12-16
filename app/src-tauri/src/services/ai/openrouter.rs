@@ -40,7 +40,7 @@ pub fn ask(http: &reqwest::blocking::Client, key: &str, model: &str, parts: &[Pa
     let resp = http
         .post(super::endpoint(&["openrouter", "ai"], "/api/v1/chat/completions"))
         .bearer_auth(key)
-        .header("X-Title", "Emberstamp")
+        .header("X-Title", "RetroDate")
         .json(&body)
         .send()
         .map_err(|e| format!("could not reach OpenRouter: {e}"))?;

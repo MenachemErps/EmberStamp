@@ -1,6 +1,10 @@
 //! Save dated copies. Originals are never touched unless `in_place` is chosen, and then a backup
-//! is written and checked first (in one `.emberstamp-backups` folder beside the photos, and an
+//! is written and checked first (in one `.retrodate-backups` folder beside the photos, and an
 //! existing backup - the first, true original - is never overwritten).
+//!
+//! The program used to be called Emberstamp and kept its backups in `.emberstamp-backups`. A backup there still counts as the
+//! first, true original: if a photo has one in either folder, no new backup is made (the file now would be the already-dated
+//! one, and it must never replace the real original).
 //!
 //! The turn you gave a photo in Review is saved so it shows the same way in every viewer:
 //! * PNG: the picture itself is turned (lossless). PNG viewers mostly ignore an EXIF orientation tag.
@@ -12,7 +16,7 @@
 //! one, and a copy that lost it would show the photo a different way up); a photo whose picture was turned drops it,
 //! or the turn would be applied twice.
 //!
-//! Files are written under a temporary name (`<name>.emberstamp-tmp`) and renamed, so a crash never
+//! Files are written under a temporary name (`<name>.retrodate-tmp`) and renamed, so a crash never
 //! leaves half a file; the temporary file is removed whatever happens.
 
 use crate::exif::{orientation_for, read_orientation, write_for_extension, ExifDate};
@@ -23,8 +27,11 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 /// The folder (beside the photos) that holds the backups made by "change the originals". Its name
-/// contains `.emberstamp-`, so scanning skips everything in it.
-pub const BACKUP_DIR: &str = ".emberstamp-backups";
+/// contains `.retrodate-`, so scanning skips everything in it.
+pub const BACKUP_DIR: &str = ".retrodate-backups";
+
+/// The same folder as the program made it when it was called Emberstamp. Backups there still count (see the top of this file).
+pub const OLD_BACKUP_DIR: &str = ".emberstamp-backups";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -131,11 +138,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The temporary name beside `target`: the WHOLE file name plus `.emberstamp-tmp`. (Replacing the
+/// The temporary name beside `target`: the WHOLE file name plus `.retrodate-tmp`. (Replacing the
 /// extension instead would give `Scan.png` and `Scan.jpg` the same temporary file.)
 fn temp_path(target: &Path) -> PathBuf {
     let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".emberstamp-tmp");
+    name.push(".retrodate-tmp");
     target.with_file_name(name)
 }
 
@@ -274,13 +281,17 @@ pub fn export_one_to(src: &Path, target: &Path, date: NaiveDate, seq: u32, rotat
     }
     if opts.in_place {
         // Back up first and check the backup before replacing the original. One folder holds them
-        // all, and a backup that is already there is the first, true original: it is kept.
-        let dir = src.parent().map(Path::to_path_buf).unwrap_or_default().join(BACKUP_DIR);
-        if let Err(e) = fs::create_dir_all(&dir) {
-            return fail(res, format!("could not make the backup folder: {e}"));
-        }
-        let backup = dir.join(src.file_name().unwrap_or_default());
-        if !backup.exists() {
+        // all, and a backup that is already there is the first, true original: it is kept - and so is one that the
+        // program made under its old name (Emberstamp), in the old folder.
+        let beside = src.parent().map(Path::to_path_buf).unwrap_or_default();
+        let file_name = src.file_name().unwrap_or_default().to_os_string();
+        let dir = beside.join(BACKUP_DIR);
+        let backup = dir.join(&file_name);
+        let old_backup = beside.join(OLD_BACKUP_DIR).join(&file_name);
+        if !backup.exists() && !old_backup.exists() {
+            if let Err(e) = fs::create_dir_all(&dir) {
+                return fail(res, format!("could not make the backup folder: {e}"));
+            }
             if let Err(e) = write_atomic(&backup, &bytes) {
                 return fail(res, format!("could not back up ({e})"));
             }
@@ -317,7 +328,7 @@ mod tests {
     use image::{ImageFormat, Rgb, RgbImage};
 
     fn tmpdir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("emberstamp-test-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("retrodate-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -470,20 +481,20 @@ mod tests {
     /// No temporary file is left behind, and two files that differ only by extension do not share one.
     #[test]
     fn no_temporary_files_are_left_and_names_do_not_collide() {
-        assert_eq!(temp_path(Path::new("/x/Scan.png")).file_name().unwrap().to_string_lossy(), "Scan.png.emberstamp-tmp");
+        assert_eq!(temp_path(Path::new("/x/Scan.png")).file_name().unwrap().to_string_lossy(), "Scan.png.retrodate-tmp");
         assert_ne!(temp_path(Path::new("/x/Scan.png")), temp_path(Path::new("/x/Scan.jpg")));
         let dir = tmpdir("tmp");
         let src = dir.join("a.png");
         RgbImage::from_pixel(4, 4, Rgb([1, 2, 3])).save(&src).unwrap();
         let r = export_one(&src, date(), 0, 180, &out_opts(&dir));
         assert!(r.error.is_none(), "{:?}", r.error);
-        let left: Vec<String> = names_in(&dir.join("out")).into_iter().filter(|n| n.contains("emberstamp")).collect();
+        let left: Vec<String> = names_in(&dir.join("out")).into_iter().filter(|n| n.contains("retrodate")).collect();
         assert!(left.is_empty(), "{left:?}");
         // A failed write cleans up too: the target is a folder, so the rename fails.
         let blocked = dir.join("out").join("b.png");
         fs::create_dir_all(&blocked).unwrap();
         assert!(write_atomic(&blocked, b"x").is_err());
-        assert!(!dir.join("out").join("b.png.emberstamp-tmp").exists());
+        assert!(!dir.join("out").join("b.png.retrodate-tmp").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -506,6 +517,24 @@ mod tests {
         assert!(r.error.is_none(), "{:?}", r.error);
         assert_eq!(fs::read(&backup).unwrap(), before, "the first backup is the true original");
         assert!(names_in(&dir.join(BACKUP_DIR)).iter().all(|n| !n.contains("tmp")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A backup the program made when it was called Emberstamp (in `.emberstamp-backups`) is the first, true original just the
+    /// same: saving over the photo again must not make a new backup of the already-dated file in the new folder.
+    #[test]
+    fn a_backup_made_under_the_old_name_is_the_first_one_and_is_kept() {
+        let dir = tmpdir("old-backup");
+        let src = dir.join("c.png");
+        RgbImage::from_pixel(4, 4, Rgb([9, 8, 7])).save(&src).unwrap();
+        let old = dir.join(OLD_BACKUP_DIR);
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("c.png"), b"the true original").unwrap();
+        let opts = ExportOptions { in_place: true, ..Default::default() };
+        let r = export_one(&src, date(), 0, 0, &opts);
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(fs::read(old.join("c.png")).unwrap(), b"the true original", "the old backup is untouched");
+        assert!(!dir.join(BACKUP_DIR).exists(), "no second backup, not even an empty folder");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -12,7 +12,7 @@ import "./pages/export-page";
 import "./pages/settings-page";
 
 /** Root layout: navigation rail + the current page. */
-export class EmberApp extends LitElement {
+export class RetroApp extends LitElement {
   private unsub?: () => void;
 
   connectedCallback() {
@@ -50,4 +50,4 @@ export class EmberApp extends LitElement {
     return html`<nav-rail></nav-rail><main>${page}</main><toast-host></toast-host><work-offer></work-offer>`;
   }
 }
-customElements.define("ember-app", EmberApp);
+customElements.define("retro-app", RetroApp);

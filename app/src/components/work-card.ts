@@ -7,7 +7,7 @@ import { layout, typescale } from "../theme/shared-styles";
 type Switchy = HTMLElement & { selected: boolean };
 
 /**
- * Settings > Your work: whether Emberstamp remembers the dates you confirm, the photos you leave without a date and the turns
+ * Settings > Your work: whether RetroDate remembers the dates you confirm, the photos you leave without a date and the turns
  * you give, so that reading a folder again can offer to bring them back. On by default; this is where it is switched off, and
  * where what was kept is forgotten.
  */
@@ -102,7 +102,7 @@ export class WorkCard extends LitElement {
     return html`<div class="card">
       <h2 class="title-large">Remember my review work</h2>
       <div class="body-medium muted">
-        When you read a folder again, or come back another day, the photos start from scratch. With this on, Emberstamp keeps the
+        When you read a folder again, or come back another day, the photos start from scratch. With this on, RetroDate keeps the
         dates you confirmed, the photos you left without a date and the turns you gave them. After you read a folder it asks whether
         to bring them back - nothing returns without your yes, a photo you have already decided about this time keeps what you
         decided, and a photo whose file has changed since is left alone. Photos you had not decided about are read fresh, so a better

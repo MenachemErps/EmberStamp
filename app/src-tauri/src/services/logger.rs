@@ -1,9 +1,11 @@
 //! The app's log file: what it did and why, so a problem can be worked out afterwards.
 //!
 //! Off by default (Settings > Troubleshooting). When on, lines are appended to
-//! `<config folder>/logs/emberstamp.log`; at 8 MB the file is renamed to `emberstamp.old.log` (replacing
+//! `<config folder>/logs/retrodate.log`; at 8 MB the file is renamed to `retrodate.old.log` (replacing
 //! the previous old copy) and a new one is started, so it can never grow without limit. Writing is best
 //! effort: a failure to write never stops the app. API keys are never passed to this module.
+//! (A log from when the program was called Emberstamp, `emberstamp.log`, is left alone: it is copied across with the rest
+//! of the old data and is simply not written to any more.)
 //!
 //! Each line starts with the seconds since the app started, `[+  12.345s]`; the header line written when
 //! the app starts (and when the level changes) gives the wall-clock time, in UTC.
@@ -18,8 +20,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
-const FILE: &str = "emberstamp.log";
-const OLD: &str = "emberstamp.old.log";
+const FILE: &str = "retrodate.log";
+const OLD: &str = "retrodate.old.log";
 
 struct Sink {
     dir: PathBuf,
@@ -92,7 +94,7 @@ pub fn note<F: FnOnce() -> String>(at: u8, text: F) {
 fn header(what: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     append(&format!(
-        "=== Emberstamp {} - {} at {} UTC - log level {} ===",
+        "=== RetroDate {} - {} at {} UTC - log level {} ===",
         env!("CARGO_PKG_VERSION"),
         what,
         diag::utc_stamp(now),

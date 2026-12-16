@@ -1,4 +1,4 @@
-// Emberstamp desktop app: the Tauri shell around `ember-core`.
+// RetroDate desktop app: the Tauri shell around `ember-core` (the engine crate keeps that name).
 //
 //   commands/   thin #[tauri::command] functions - argument plumbing only
 //   services/   the work: scanning jobs, AI helpers, previews, settings, decisions, the log
@@ -17,8 +17,18 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
+            // The program used to be called Emberstamp and kept its data under another folder name: copy it across, once.
+            let adopted = services::migrate::adopt_old_data(&dir);
             let state = state::AppState::load(dir.clone());
             services::logger::init(dir.clone(), state.settings().log_level);
+            match adopted {
+                Ok(true) => services::logger::write(
+                    1,
+                    "copied the settings, taught readers and remembered work of the old Emberstamp program (the old folder was left as it was)",
+                ),
+                Ok(false) => {}
+                Err(e) => services::logger::write(1, &format!("could not copy the old Emberstamp data: {e}")),
+            }
             // Use the reader the app taught itself last time (the built-in one if there is none, or it cannot be loaded).
             services::teach::apply_active(&dir);
             // Likewise the stamp finder: yours if you chose one and it loads, otherwise Will Pike's built-in one.
@@ -89,5 +99,5 @@ fn main() {
             commands::finder::finder_export,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Emberstamp");
+        .expect("error while running RetroDate");
 }

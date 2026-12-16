@@ -106,7 +106,7 @@ export class ExportPage extends LitElement {
           <div class="title-medium" style="margin-bottom:12px">Where</div>
           <div class="folder">
             <md-icon>${o.inPlace ? "edit_document" : "drive_folder_upload"}</md-icon>
-            <span class="path body-large">${o.inPlace ? "Change the originals (each is backed up in a .emberstamp-backups folder first)" : o.outputDir ?? html`<span class="muted">Choose a folder for the copies</span>`}</span>
+            <span class="path body-large">${o.inPlace ? "Change the originals (each is backed up in a .retrodate-backups folder first)" : o.outputDir ?? html`<span class="muted">Choose a folder for the copies</span>`}</span>
             <md-filled-tonal-button ?disabled=${store.exporting} @click=${this.chooseOut}>Choose</md-filled-tonal-button>
           </div>
           <div class="opt">
@@ -134,7 +134,7 @@ export class ExportPage extends LitElement {
             (v) => this.set({ yearFolders: v }),
             o.inPlace,
           )}
-          ${this.toggle("Change the originals instead", "Not recommended. Each original is backed up first, in one .emberstamp-backups folder beside the photos, and the backup is checked. A backup that is already there is never replaced.", o.inPlace, (v) => this.set({ inPlace: v }))}
+          ${this.toggle("Change the originals instead", "Not recommended. Each original is backed up first, in one .retrodate-backups folder beside the photos, and the backup is checked. A backup that is already there is never replaced.", o.inPlace, (v) => this.set({ inPlace: v }))}
         </div>
         <div class="card filled col">
           <div class="body-large muted">Ready to save</div>

@@ -286,7 +286,7 @@ export class SettingsPage extends LitElement {
     return html`<div class="card">
       <h2 class="title-large">1 \u00b7 Your confirmed stamps</h2>
       <div class="body-medium muted">
-        Every date you confirm is a lesson. With this on, Emberstamp keeps a small picture of the stamp, the date you confirmed, and where on
+        Every date you confirm is a lesson. With this on, RetroDate keeps a small picture of the stamp, the date you confirmed, and where on
         the photo the stamp was. Steps 2 and 3 learn from these. They stay on this PC, in <code>labels.csv</code> and <code>boxes.csv</code>,
         and your scans are only read.
       </div>
@@ -468,7 +468,7 @@ export class SettingsPage extends LitElement {
       ${this.logText ? html`<textarea class="logbox" readonly .value=${this.logText}></textarea>` : nothing}
       <div class="body-medium muted" style="padding-top:14px">
         Remembered about your work: ${mi ? `${mi.marks} stamp boxes you drew and ${mi.dates} dates you confirmed` : "not counted yet"}
-        - only where on which scan, no pictures. It is what lets Emberstamp learn your stamp spots and tell a box you drew from one it found itself.
+        - only where on which scan, no pictures. It is what lets RetroDate learn your stamp spots and tell a box you drew from one it found itself.
         ${mi ? html`<br /><code>${mi.path}</code>` : nothing}
       </div>
     </div>`;
@@ -491,7 +491,7 @@ export class SettingsPage extends LitElement {
           ${SECTIONS.map(([id, label]) => html`<md-text-button @click=${() => this.jump(id)}>${label}</md-text-button>`)}
         </div>
 
-        ${this.head("reading", "Reading", "Where Emberstamp looks for the date stamp on a print, and how it reads it.")}
+        ${this.head("reading", "Reading", "Where RetroDate looks for the date stamp on a print, and how it reads it.")}
 
         <div class="card">
           <h2 class="title-large">Stamp spots</h2>
@@ -560,16 +560,16 @@ export class SettingsPage extends LitElement {
           ${this.yearNote ? html`<div class="body-medium bad" role="status">${this.yearNote}</div>` : nothing}
         </div>
 
-        ${this.head("work", "Your work", "What Emberstamp remembers about the photos you have reviewed.")}
+        ${this.head("work", "Your work", "What RetroDate remembers about the photos you have reviewed.")}
 
         <work-card></work-card>
 
-        ${this.head("teaching", "Teaching", "Make Emberstamp better at your photos, from the dates you confirm.")}
+        ${this.head("teaching", "Teaching", "Make RetroDate better at your photos, from the dates you confirm.")}
 
         <div class="card">
           <h2 class="title-large">How teaching works</h2>
           <div class="body-medium muted">
-            Every date you confirm is a lesson. Emberstamp can use them in three steps, each with its own card below. Nothing changes without
+            Every date you confirm is a lesson. RetroDate can use them in three steps, each with its own card below. Nothing changes without
             you: a new reader or finder is tested on photos it never practised on, and only switches on if it is clearly better - with one click to go back.
           </div>
           <div class="steps">
@@ -585,7 +585,7 @@ export class SettingsPage extends LitElement {
 
         <finder-card></finder-card>
 
-        ${this.head("ai", "AI helper", "An online model that can read a stamp Emberstamp could not.")}
+        ${this.head("ai", "AI helper", "An online model that can read a stamp RetroDate could not.")}
 
         <div class="card">
           <h2 class="title-large">AI helper</h2>

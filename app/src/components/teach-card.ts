@@ -281,7 +281,7 @@ export class TeachCard extends LitElement {
     return html`<div class="card">
       <h2 class="title-large">2 \u00b7 Teach the reader</h2>
       <div class="body-medium muted">
-        The reader is the part of Emberstamp that reads the digits of a stamp once it has been found. It practises on the stamps from step 1,
+        The reader is the part of RetroDate that reads the digits of a stamp once it has been found. It practises on the stamps from step 1,
         is tested on stamps it never saw, and only switches to the new reader if it is clearly better - one click to go back.
         Everything stays on this PC.
       </div>

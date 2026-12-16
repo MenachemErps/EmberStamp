@@ -117,7 +117,7 @@ export class ScanPage extends LitElement {
       <div class="page-header">
         <div class="grow">
           <div class="headline-medium">Date your scans</div>
-          <div class="body-large muted">Emberstamp finds the orange date in the corner of each print and saves dated copies.</div>
+          <div class="body-large muted">RetroDate finds the orange date in the corner of each print and saves dated copies.</div>
         </div>
       </div>
 
@@ -147,7 +147,7 @@ export class ScanPage extends LitElement {
         ${store.scanning || p.total
           ? html`<md-linear-progress .value=${pct} ?indeterminate=${store.scanning && p.done === 0}></md-linear-progress>
               <div class="row body-medium muted" style="margin-top:8px">
-                ${p.done} of ${p.total} read${p.aiCalls ? html` · ${p.aiCalls} AI calls` : nothing}
+                ${p.done} of ${p.total} read${p.aiCalls ? html` \u00b7 ${p.aiCalls} AI calls` : nothing}
               </div>`
           : nothing}
         ${store.records.length
@@ -175,7 +175,7 @@ export class ScanPage extends LitElement {
           </div>`
         : html`<div class="how">
             <div class="card"><md-icon>travel_explore</md-icon><div class="title-medium">Looks where stamps are</div>
-              <div class="body-medium muted">Along the long edges near the corners of a 4×6 print, turned upright whichever way you scanned it.</div></div>
+              <div class="body-medium muted">Along the long edges near the corners of a 4\u00d76 print, turned upright whichever way you scanned it.</div></div>
             <div class="card"><md-icon>pin</md-icon><div class="title-medium">Reads LED digits</div>
               <div class="body-medium muted">Joins the little dashes, straightens italic digits and matches seven-segment shapes.</div></div>
             <div class="card"><md-icon>fact_check</md-icon><div class="title-medium">You stay in charge</div>

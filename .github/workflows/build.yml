@@ -6,8 +6,7 @@
 #   app      - the Windows program (installer + portable exe), in parallel with engine. It also runs the APP crate's own
 #              tests (informational for now: a failure is posted on the pull request but does not stop the release).
 #              A release build does not compile #[cfg(test)] code, so before this step those tests were never even compiled.
-#              It also keeps the exact library versions the build used (Cargo.lock, app/package-lock.json) as an artifact,
-#              because neither file was committed and so every build otherwise picked the newest versions that fit.
+#              It also keeps the exact library versions the build used (Cargo.lock, app/package-lock.json) as an artifact.
 #   release  - only on main, only if all three passed: publishes the exe files as the latest release
 #   lockfiles- only on main, only if all three passed: when the repository has no Cargo.lock / app/package-lock.json yet,
 #              commits the ones that build used, once. After that the builds use exactly those versions. It never changes
@@ -208,7 +207,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test -p emberstamp --release 2>&1 | tee app-tests.log
+          cargo test -p retrodate --release 2>&1 | tee app-tests.log
       - name: Post the app test result on the pull request
         if: steps.apptests.outcome == 'failure' && github.event_name == 'pull_request'
         shell: bash
@@ -241,12 +240,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p out
-          cp target/release/emberstamp.exe out/Emberstamp-portable.exe
+          cp target/release/retrodate.exe out/RetroDate-portable.exe
           cp target/release/bundle/nsis/*.exe out/
           ls -la out
       - uses: actions/upload-artifact@v4
         with:
-          name: emberstamp-windows
+          name: retrodate-windows
           path: out/
           if-no-files-found: error
 
@@ -258,20 +257,20 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: emberstamp-windows
+          name: retrodate-windows
           path: out
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.1.${{ github.run_number }}
-          name: Emberstamp 0.1.${{ github.run_number }}
+          name: RetroDate 0.1.${{ github.run_number }}
           target_commitish: ${{ github.sha }}
           make_latest: true
           files: out/*
           body: |
             Built from ${{ github.sha }} after the engine tests passed.
 
-            * **Emberstamp_…_x64-setup.exe** - installs for your user (no admin needed).
-            * **Emberstamp-portable.exe** - runs without installing (uses the WebView2 runtime that Windows 10/11 already have).
+            * **RetroDate_…_x64-setup.exe** - installs for your user (no admin needed).
+            * **RetroDate-portable.exe** - runs without installing (uses the WebView2 runtime that Windows 10/11 already have).
 
   lockfiles:
     name: Commit the lock files (once)
