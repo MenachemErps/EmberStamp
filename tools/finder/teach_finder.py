@@ -12,10 +12,11 @@ only writes finder.onnx when the new one is clearly better.
     python teach_finder.py "<teaching folder>" --resume            # carry on a run that was stopped
     python teach_finder.py "<teaching folder>" --base my_finder.pt # start from your own finder instead of Will Pike's
 
-The app runs this same script (Settings > Teach Emberstamp > Stamp finder) and reads its progress lines (--machine).
+The app runs this same script (Settings > Teaching > step 3, Teach the stamp finder) and reads its progress lines (--machine).
 
 Needs:  pip install ultralytics huggingface_hub onnx onnxslim
-(PyTorch comes with ultralytics; with an NVIDIA card it uses the GPU by itself.)
+(PyTorch comes with ultralytics. With an NVIDIA card it uses the graphics card by itself - but only if the PyTorch that
+got installed is a CUDA build; a plain pip install on Windows is usually the processor-only one. The run says which it is.)
 
 What it reads and writes:
   * Your photos and the teaching folder are only READ.
@@ -176,7 +177,7 @@ def build_dataset(folders, out: Path, all_kinds: bool):
     for folder in folders:
         rows = read_boxes(folder)
         if rows is None:
-            print(f"  {folder}: no boxes.csv here (the app writes it when you confirm a photo with 'Save stamp crops' on)")
+            print(f"  {folder}: no boxes.csv here (the app writes it when you confirm a photo with 'Keep a picture of every stamp I confirm' on)")
             continue
         found_any = True
         for r in rows:
@@ -194,9 +195,9 @@ def build_dataset(folders, out: Path, all_kinds: bool):
             else:
                 chosen.append(r)
     if not found_any:
-        die("None of those folders has a boxes.csv yet. In Emberstamp turn on 'Save stamp crops when I confirm a date' "
-            "(Settings > Teach the reader) and confirm photos - or press 'Save all confirmed now' for the photos that are "
-            "open - then run this again.")
+        die("None of those folders has a boxes.csv yet. In Emberstamp open Settings > Teaching, turn on 'Keep a picture of "
+            "every stamp I confirm' (step 1) and confirm photos - or press 'Add the dates I already confirmed' for the "
+            "photos that are open - then run this again.")
 
     ds = out / "dataset"
     # an earlier version of this script used images/val: nothing may be left behind in it
@@ -408,6 +409,38 @@ def is_out_of_memory(e: Exception) -> bool:
     return "out of memory" in t or "cuda error: out of memory" in t
 
 
+def device_note():
+    """Where teaching will run, in words - and a warning when this PC has an NVIDIA graphics card that the installed
+    PyTorch cannot use (a plain pip install on Windows usually gets the processor-only build, and nothing else says so).
+    Returns (where, warning or None). Never raises: it is only a message."""
+    try:
+        import torch
+    except Exception:
+        return "the processor", None
+    try:
+        if torch.cuda.is_available():
+            try:
+                name = str(torch.cuda.get_device_name(0))
+            except Exception:
+                name = "NVIDIA"
+            return f"the graphics card ({name})", None
+    except Exception:
+        pass
+    warning = None
+    try:
+        import subprocess
+        if shutil.which("nvidia-smi"):
+            r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=15,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode == 0 and "GPU" in (r.stdout or ""):
+                warning = ("This PC has an NVIDIA graphics card, but the PyTorch that is installed cannot use it, so teaching "
+                           "runs on the processor and is much slower. Installing the CUDA build of PyTorch (see the install "
+                           "page on pytorch.org) fixes that.")
+    except Exception:
+        pass
+    return "the processor (no graphics card in use)", warning
+
+
 def teach(base: Path, data_yaml: Path, out: Path, a):
     from ultralytics import YOLO
     sizes = batch_sizes(a.batch)
@@ -497,7 +530,13 @@ def main():
     print("Testing the finder you have now on the test photos ...", flush=True)
     before = score(base, data_yaml, a.imgsz, a.batch, out, "test_before")
 
-    say("STAGE", "train|Teaching the finder")
+    where, device_warning = device_note()
+    print(f"Teaching will run on {where}.", flush=True)
+    if device_warning:
+        print(device_warning, flush=True)
+        say("STAGE", "train|Teaching the finder on the processor - slow: this PC has a graphics card the installed PyTorch cannot use")
+    else:
+        say("STAGE", f"train|Teaching the finder on {where}")
     last = out / "train" / "weights" / "last.pt"
     if a.resume and last.is_file():
         from ultralytics import YOLO
