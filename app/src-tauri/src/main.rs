@@ -98,6 +98,7 @@ fn main() {
             commands::finder::finder_delete,
             commands::finder::finder_import,
             commands::finder::finder_export,
+            commands::finder::finder_keep_anyway,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RetroDate");

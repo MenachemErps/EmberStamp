@@ -50,3 +50,10 @@ pub async fn finder_import(app: AppHandle, path: String) -> Result<String, Strin
 pub async fn finder_export(app: AppHandle, id: Option<String>, folder: String) -> Result<String, String> {
     blocking(move || finder_teach::export_finder(&app, id, &folder)).await
 }
+
+/// "Use it anyway": the finder the last run made although the run did not find it clearly better. It is checked, saved
+/// and switched on; the one that was in use stays saved. Returns the id it was saved under.
+#[tauri::command]
+pub async fn finder_keep_anyway(app: AppHandle) -> Result<String, String> {
+    blocking(move || finder_teach::keep_anyway(&app)).await
+}
