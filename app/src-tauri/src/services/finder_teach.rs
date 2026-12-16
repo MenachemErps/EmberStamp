@@ -12,9 +12,12 @@
 //! Rules that hold throughout (the same as for the reader):
 //! * nothing starts without a click, and one run at a time (never while a folder is being read or saved);
 //! * your photos and the teaching folders are only ever read;
-//! * a run that fails, is stopped, or is not clearly better changes nothing - the finder in use stays;
-//! * a new finder only replaces the one in use if the script found it clearly better on photos it never trained on,
-//!   and this program can load and run it; the old one is kept, so going back is one click;
+//! * a run that fails or is stopped changes nothing - the finder in use stays;
+//! * a new finder only replaces the one in use BY ITSELF if the script found it clearly better on photos it never trained
+//!   on, and this program can load and run it; the old one is kept, so going back is one click;
+//! * a finder that was NOT clearly better is not thrown away: the script still exports it, and when this program can run
+//!   it the window offers "Use it anyway" ([`keep_anyway`]). Nothing is switched on until that is pressed, and it works
+//!   only until the next run starts (the file lives in the run's working folder);
 //! * if a saved finder cannot be loaded when the app starts, the built-in one is used and the app carries on;
 //! * the built-in finder is the default, and the one answering whenever your own finder fails on a photo.
 //!
@@ -362,6 +365,76 @@ pub fn export_finder(app: &AppHandle, id: Option<String>, folder: &str) -> Resul
     ))
 }
 
+/// What a run's report says about the finder it made, as the description a saved finder keeps. Read leniently: a report
+/// with numbers missing just gives zeros.
+fn meta_from_result(v: &serde_json::Value, parent: Option<&str>) -> Meta {
+    Meta {
+        parent: parent.unwrap_or_default().to_string(),
+        photos_trained: count_of(v, "trainPhotos"),
+        photos_held: count_of(v, "testPhotos"),
+        map50_before: num(v, "before", "map50"),
+        map50_after: num(v, "after", "map50"),
+        recall_before: num(v, "before", "recall"),
+        recall_after: num(v, "after", "recall"),
+        from_original: false,
+        note: "kept at your request although it was not clearly better".to_string(),
+        ..Default::default()
+    }
+}
+
+/// The finder the last run made (`run/finder.onnx`) and its report, when this program can run it.
+fn take_candidate(root: &Path) -> Result<(Vec<u8>, serde_json::Value), String> {
+    let run_dir = root.join("run");
+    let onnx = run_dir.join("finder.onnx");
+    if !onnx.is_file() {
+        return Err("There is no finder from the last run to use. Teach the finder again.".to_string());
+    }
+    let bytes = std::fs::read(&onnx).map_err(|e| format!("could not read the new finder: {e}"))?;
+    finder::check(&bytes).map_err(|e| format!("This program cannot run the new finder: {e}"))?;
+    let result = std::fs::read_to_string(run_dir.join("result.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    Ok((bytes, result))
+}
+
+/// "Use it anyway": take the finder the last run made although the run did not find it clearly better. It is checked (this
+/// program has to be able to run it), saved like any other finder and switched on. The finder that was in use stays saved,
+/// so going back is one click. Returns the id it was saved under. It can be done once per run: the file is removed after
+/// it is saved.
+pub fn keep_anyway(app: &AppHandle) -> Result<String, String> {
+    if running() {
+        return Err("Stop the finder run first.".to_string());
+    }
+    let state = app.state::<AppState>();
+    if state.scanning.load(Ordering::SeqCst) {
+        return Err("Wait for the folder to finish reading first.".to_string());
+    }
+    let root = root_of(&state.config_dir);
+    let (bytes, result) = take_candidate(&root)?;
+    let run_dir = root.join("run");
+    let prev = active(&root);
+    let best_pt = run_dir.join("train").join("weights").join("best.pt");
+    let saved = save(&root, meta_from_result(&result, prev.as_deref()), &bytes, if best_pt.is_file() { Some(best_pt.as_path()) } else { None })?;
+    if let Err(e) = activate(&root, Some(&saved.id), prev.as_deref()) {
+        // saved but could not be switched on: do not leave a finder in the list that nothing asked for
+        remove_files(&root, &saved.id);
+        return Err(format!("The new finder could not be switched on: {e}"));
+    }
+    // once only
+    let _ = std::fs::remove_file(run_dir.join("finder.onnx"));
+    dismiss();
+    let removed = prune(&root, KEEP_FINDERS);
+    logger::write(
+        1,
+        &format!(
+            "finder: you chose to use {} although it was not clearly better (mAP50 {:.3} -> {:.3}); switched on; {removed} old finders removed",
+            saved.id, saved.map50_before, saved.map50_after
+        ),
+    );
+    Ok(saved.id)
+}
+
 // ------------------------------------------------------------------------------------------ what the window shows
 
 #[derive(Clone, Serialize)]
@@ -448,6 +521,12 @@ pub struct Finished {
     pub map50_after: f32,
     pub recall_before: f32,
     pub recall_after: f32,
+    /// Boxes per photo that are not on a stamp, at the program's own settings (0 when the script could not count them).
+    pub extra_before: f32,
+    pub extra_after: f32,
+    /// The new finder was NOT clearly better, but it was exported and this program can run it, so the window offers
+    /// "Use it anyway" ([`keep_anyway`]). Nothing has been changed.
+    pub can_keep_anyway: bool,
     pub minutes: f32,
 }
 
@@ -899,6 +978,8 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
         map50_after: num(&result, "after", "map50"),
         recall_before: num(&result, "before", "recall"),
         recall_after: num(&result, "after", "recall"),
+        extra_before: num(&result, "before", "extra"),
+        extra_after: num(&result, "after", "extra"),
         minutes: started.elapsed().as_secs_f32() / 60.0,
         previous: prev.clone(),
         reason: result.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string(),
@@ -915,14 +996,19 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
         logger::write(1, &format!("finder: better but not exported: {why}"));
         return fin;
     }
-    if !better || !onnx.is_file() {
+    if !better {
         logger::write(
             1,
             &format!(
-                "finder: not clearly better (mAP50 {:.3} -> {:.3}); your finder is unchanged",
-                fin.map50_before, fin.map50_after
+                "finder: not clearly better (mAP50 {:.3} -> {:.3}, boxes with no stamp per photo {:.2} -> {:.2}): {}; your finder is unchanged",
+                fin.map50_before, fin.map50_after, fin.extra_before, fin.extra_after, fin.reason
             ),
         );
+        // The script exports the new finder even then. When this program can run it, the window offers "Use it anyway";
+        // nothing is switched on here.
+        if onnx.is_file() {
+            fin.can_keep_anyway = std::fs::read(&onnx).map(|b| finder::check(&b).is_ok()).unwrap_or(false);
+        }
         return fin;
     }
     let bytes = match std::fs::read(&onnx) {
@@ -1086,10 +1172,43 @@ mod tests {
         assert_eq!(num(&v, "after", "recall"), 0.9f32);
     }
 
+    /// A finder kept anyway remembers the numbers of the run that made it, so the list of finders says how it did.
+    #[test]
+    fn a_finder_kept_anyway_remembers_the_numbers_of_its_run() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"trainPhotos":119,"testPhotos":30,"before":{"map50":0.04,"recall":0.03,"extra":0.02},"after":{"map50":0.65,"recall":0.63,"extra":0.4}}"#,
+        )
+        .unwrap();
+        let m = meta_from_result(&v, Some("finder-5"));
+        assert_eq!((m.photos_trained, m.photos_held, m.parent.as_str()), (119, 30, "finder-5"));
+        assert!((m.map50_before - 0.04).abs() < 1e-6 && (m.map50_after - 0.65).abs() < 1e-6);
+        assert!((m.recall_before - 0.03).abs() < 1e-6 && (m.recall_after - 0.63).abs() < 1e-6);
+        assert!(m.note.contains("not clearly better"));
+        assert!((num(&v, "after", "extra") - 0.4).abs() < 1e-6, "the boxes with no stamp are read too");
+        // a report with nothing in it gives zeros, never a panic
+        let none = meta_from_result(&serde_json::Value::Null, None);
+        assert_eq!((none.photos_trained, none.photos_held, none.parent.as_str()), (0, 0, ""));
+    }
+
+    /// "Use it anyway" needs a finder from the last run; with none it says so plainly and changes nothing.
+    #[test]
+    fn using_a_finder_anyway_needs_one_from_the_last_run() {
+        let root = temp_dir("anyway");
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        let e = take_candidate(&root).unwrap_err();
+        assert!(e.contains("no finder from the last run"), "{e}");
+        assert!(list(&root).is_empty(), "nothing was saved");
+        assert_eq!(active(&root), None, "nothing was switched on");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_script_that_is_built_in_is_the_real_one() {
         assert!(SCRIPT.contains("def main()"));
         assert!(SCRIPT.contains("--machine"));
+        // the run says WHICH rule a finder failed, and exports the finder whether or not it was clearly better
+        assert!(SCRIPT.contains("def judge("));
+        assert!(SCRIPT.contains("\"reasons\": reasons"));
         // built from parts: the push tooling rewrites literal web addresses
         let slashes = format!(":{}", "//");
         assert!(!SCRIPT.contains(&slashes), "no literal web addresses in the script");
