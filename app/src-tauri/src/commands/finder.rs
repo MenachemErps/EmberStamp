@@ -22,6 +22,12 @@ pub fn finder_stop() {
     finder_teach::stop();
 }
 
+/// The window has shown how the last run ended; forget it.
+#[tauri::command]
+pub fn finder_dismiss() {
+    finder_teach::dismiss();
+}
+
 /// Switch to a saved finder, or (`None`) back to the one built into the program.
 #[tauri::command]
 pub async fn finder_use(app: AppHandle, id: Option<String>) -> Result<(), String> {
