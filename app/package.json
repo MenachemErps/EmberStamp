@@ -2,12 +2,14 @@
   "name": "retrodate-ui",
   "private": true,
   "version": "0.1.0",
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "start": "node ../tools/dev.mjs",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types tests/why-summary.test.mts",
     "icons": "python ../tools/make_icon.py src-tauri/app-icon.png && tauri icon src-tauri/app-icon.png",
     "tauri": "tauri"
   },
