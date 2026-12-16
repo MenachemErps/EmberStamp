@@ -172,9 +172,11 @@ mod tests {
         set_level(OFF);
     }
 
+    /// The reason is kept whatever the log level is, so this test must NOT touch the level: it is one global setting, and the
+    /// test above sets it and relies on it while tests run side by side (an earlier version of this test reset it and made
+    /// that one fail).
     #[test]
-    fn the_reason_stays_on_its_thread_is_kept_with_the_log_off_and_a_new_photo_forgets_it() {
-        set_level(OFF);
+    fn the_reason_stays_on_its_thread_and_a_new_photo_forgets_it() {
         begin();
         assert!(take_verdict().is_none());
         let key = reading_key("7 15 '98", Rect::new(1, 2, 3, 4));
