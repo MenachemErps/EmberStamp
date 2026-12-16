@@ -1,4 +1,4 @@
-# How Emberstamp reads a date stamp
+# How RetroDate reads a date stamp
 
 Each step uses a method with a track record; the sources are listed at the end. Parameter values
 are fractions of the print so they hold at any scan resolution. The code is the authority: the header
@@ -125,7 +125,7 @@ much the row glows compared with the brightest row **that read as a date** (a br
 not count). Rows of only 1s and 7s (blinds, fences, the scanner edge) have their confidence cut to 30%. A date the
 reader is nearly blind to (confidence under 0.10) is kept as text but not offered as a date.
 
-**Read** (`ok`) needs **all** of these, and the log's `verdict:` line names the first that fails:
+**Read** (`ok`) needs **all** of these, and the log's `verdict:` line (and Review's "why it is waiting for you" line) names the first that fails:
 1. a complete date was read;
 2. its order is *settled*: the usual layout (penalty 0), or the only date those digits can make (exactly three
    groups, no alternative date, penalty at most 2) - `25 12 '03` can only be 25 December;
@@ -145,8 +145,10 @@ into a JPEG `APP1` segment or a PNG `eXIf` chunk; the image data is copied byte 
 written (camera make, exposure and GPS in an old block are not carried over); the Orientation tag of a photo the user
 did not turn is kept, and a photo whose picture was turned drops it so the turn is not applied twice. Times are noon
 plus one second per photo of the same day, so libraries keep scan order. Copies are written to a temporary name
-(`<name>.emberstamp-tmp`) and renamed; a copy is never written over its own source (checked on the real files, however
-the folder is spelled), and two photos with the same name are saved as `name.jpg` and `name_2.jpg`.
+(`<name>.retrodate-tmp`) and renamed; a copy is never written over its own source (checked on the real files, however
+the folder is spelled), and two photos with the same name are saved as `name.jpg` and `name_2.jpg`. With *Change the
+originals*, the first, true original is backed up in `.retrodate-backups` (a backup the older program, called Emberstamp,
+made in `.emberstamp-backups` counts as that first original too, so it is never replaced by an already-dated copy).
 
 ## Sources
 * PyImageSearch, *Recognizing digits with OpenCV and Python* (seven-segment region tests).
