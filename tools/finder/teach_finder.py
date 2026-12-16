@@ -2,7 +2,7 @@
 """
 teach_finder.py - teach the stamp finder (the YOLO model that says WHERE the stamp is) from your own photos.
 
-Emberstamp writes boxes.csv next to labels.csv in its teaching folder: for every photo you confirm, where on the
+RetroDate writes boxes.csv next to labels.csv in its teaching folder: for every photo you confirm, where on the
 whole photo the stamp is. This script turns those boxes into a training set, fine-tunes the finder from where it
 is now (it never starts from scratch), tests the old and the new finder on photos neither trained on, and
 only writes finder.onnx when the new one is clearly better.
@@ -195,7 +195,7 @@ def build_dataset(folders, out: Path, all_kinds: bool):
             else:
                 chosen.append(r)
     if not found_any:
-        die("None of those folders has a boxes.csv yet. In Emberstamp open Settings > Teaching, turn on 'Keep a picture of "
+        die("None of those folders has a boxes.csv yet. In RetroDate open Settings > Teaching, turn on 'Keep a picture of "
             "every stamp I confirm' (step 1) and confirm photos - or press 'Add the dates I already confirmed' for the "
             "photos that are open - then run this again.")
 
@@ -473,7 +473,7 @@ def teach(base: Path, data_yaml: Path, out: Path, a):
 
 def main():
     global MACHINE
-    ap = argparse.ArgumentParser(description="Teach the stamp finder from the boxes Emberstamp saved.")
+    ap = argparse.ArgumentParser(description="Teach the stamp finder from the boxes RetroDate saved.")
     ap.add_argument("folders", nargs="+", help="teaching folder(s) with boxes.csv")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "finder_run"))
     ap.add_argument("--base", help="finder weights (.pt) to start from (default: the one the app bundles)")
