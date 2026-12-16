@@ -123,7 +123,7 @@ export class WorkOfferBanner extends LitElement {
     return html`<div class="box" role="alert" aria-live="polite">
       <div class="title-small">You already reviewed some of these photos</div>
       <div class="body-medium">
-        Emberstamp remembers your work: ${this.describe(o)} on ${o.total} of the photos in this folder. Bring it back?
+        RetroDate remembers your work: ${this.describe(o)} on ${o.total} of the photos in this folder. Bring it back?
         Photos you had not decided about are read fresh, and nothing is changed in your photo files.
       </div>
       ${this.note ? html`<div class="body-small bad" role="status">${this.note}</div>` : nothing}
