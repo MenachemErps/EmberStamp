@@ -10,12 +10,14 @@
 //! * [`reader`] - the network for training, and its file format
 //! * [`augment`] - making every picture a little different each time it is used
 //! * [`data`] - reading `labels.csv` folders and choosing which stamps are kept aside to test with
+//! * [`boxes`] - `boxes.csv`: where the stamp is on each confirmed photo, which is what the stamp finder learns from
 //! * [`train`] - the loop, the test on unseen stamps, and the rule for when a new reader is worth using
 //! * [`library`] - counting what the teaching folders hold without opening a picture, and whether it is enough
 //! * [`registry`] - the readers the app has taught itself: saved on disk, which one is in use, how to go back
 //! * [`bundled`] - the reader built into the program, as a file (where a first run starts from)
 
 pub mod augment;
+pub mod boxes;
 pub mod bundled;
 pub mod ctc;
 pub mod data;
