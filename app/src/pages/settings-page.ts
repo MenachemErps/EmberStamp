@@ -2,6 +2,7 @@ import { LitElement, css, html, nothing } from "lit";
 import "../components/teach-card";
 import "../components/finder-card";
 import "../components/crop-check";
+import "../components/work-card";
 import { api, errorText } from "../services/api";
 import type {
   AiMode, AiProvider, AiSettings, Appearance, DateOrder, EngineOptions, LogInfo, LogLevel, MarksInfo, Settings,
@@ -19,6 +20,7 @@ const NO_TRAINING: TrainingSettings = { enabled: false, folder: null };
 /** The sections of the page, in order: the id the jump bar scrolls to, and its label. */
 const SECTIONS: Array<[string, string]> = [
   ["reading", "Reading"],
+  ["work", "Your work"],
   ["teaching", "Teaching"],
   ["ai", "AI helper"],
   ["look", "Appearance"],
@@ -557,6 +559,10 @@ export class SettingsPage extends LitElement {
           </div>
           ${this.yearNote ? html`<div class="body-medium bad" role="status">${this.yearNote}</div>` : nothing}
         </div>
+
+        ${this.head("work", "Your work", "What Emberstamp remembers about the photos you have reviewed.")}
+
+        <work-card></work-card>
 
         ${this.head("teaching", "Teaching", "Make Emberstamp better at your photos, from the dates you confirm.")}
 

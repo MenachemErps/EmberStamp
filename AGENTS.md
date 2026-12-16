@@ -4,18 +4,19 @@ Read this whole file before you change anything. It says what Emberstamp is, how
 
 ## 0. The one-paragraph version
 
-Emberstamp is a Windows desktop program that reads the orange date stamp on scanned film prints and writes the real date into dated copies. An engine in Rust (`crates/ember-core`) finds the stamp and reads it with two readers (an older seven-segment template reader and a small trained network), a Tauri 2 backend (`app/src-tauri`) runs scans, the AI helper, saving and teaching, and a Material 3 frontend (`app/src`, Lit + Material Web) is the window. The owner reviews every unsure photo by hand, so the program's job is to be **right when it says it is sure, honest when it is not, and never to lose or change a photo or a decision of the owner's**. Two trained models (the **reader** and the **finder**) can be taught from the owner's own confirmed photos inside the app.
+Emberstamp is a Windows desktop program that reads the orange date stamp on scanned film prints and writes the real date into dated copies. An engine in Rust (`crates/ember-core`) finds the stamp and reads it with two readers (an older seven-segment template reader and a small trained network), a Tauri 2 backend (`app/src-tauri`) runs scans, the AI helper, saving and teaching, and a Material 3 frontend (`app/src`, Lit + Material Web) is the window. The owner reviews every unsure photo by hand, so the program's job is to be **right when it says it is sure, honest when it is not, and never to lose or change a photo or a decision of the owner's**. Two trained models (the **reader** and the **finder**) can be taught from the owner's own confirmed photos inside the app, and the owner's review work is remembered between scans.
 
 ## 1. How to work with the owner
 
 These come from what the owner has asked for, repeatedly:
 
 * **Say exactly what is true.** Distinguish *written*, *pushed*, *compiled by CI*, *tests run*, *tried on real scans*, *merged*. Never say something is fixed, tested or verified unless that status has actually been confirmed. Correct earlier mistakes plainly.
-* **New features are optional and off by default; existing behaviour is preserved** unless the owner chooses otherwise. Never replace or damage an existing working model, photo, or setting. The built-in models are always the default and the fallback.
+* **New features are optional and off by default; existing behaviour is preserved** unless the owner chooses otherwise. Never replace or damage an existing working model, photo, or setting. The built-in models are always the default and the fallback. (The one feature that is on by default, remembering review work, was the owner's explicit choice - "ask each time, with an off option".)
 * **Complete a multi-part task before reporting back.** Do not stop after each small step. When asked for an explanation or an opinion, answer that - do not start changing code.
 * **Explain in plain language, with the correct term.** The owner is learning the machine-learning side (reader vs finder, fine-tuning vs from scratch, loss, held-out score). Name the real thing and say what it is.
 * **Give exact commands and few steps** when asking the owner to do something. Do not give a path as an example that looks like a real one.
 * The owner has a Windows PC (a Dell OptiPlex; check whether it has an NVIDIA card before promising GPU speed), runs the training scripts themselves and pastes the output back.
+* **Decided against (do not re-propose): saving file dates in the local time zone.** It needs a `chrono` build feature for a cosmetic gain. Dates before 1970 and the EXIF/XMP corner cases are also left as they are unless the owner asks.
 
 ## 2. The map
 
@@ -35,21 +36,22 @@ crates/ember-core/            ENGINE. No UI, no network, no Tauri. `cargo test -
   src/constrain.rs            what to do when the reader's top text is not a usable date (uses neighbour hints)
   src/spot.rs                 remembered stamp spots (where the camera prints the date), read hard first
   src/boost.rs, enhance.rs    extra reads and the optional brightened read
-  src/exif.rs, export.rs      writing the date into JPEG/PNG, saving copies, backups
+  src/exif.rs, export.rs      writing the date into JPEG/PNG, saving copies, backups, keeping/replacing the orientation tag
   src/learn/                  teaching the reader in-app: data (labels.csv, held-out split), train, nn, ctc, optim, rng, augment,
-                              reader (Params), registry (saved readers), bundled, library (counts), boxes (boxes.csv for the finder)
+                              reader (Params), registry (saved readers, atomic_write), bundled, library (counts), boxes (boxes.csv for the finder)
   src/diag.rs                 per-photo notes the log shows (thread-local; take() after each photo)
   tests/synthetic_scans.rs    drawn scans in 4 orientations: >= 6/8 right and NONE wrong while marked Read
 app/src-tauri/                BACKEND (Tauri 2)
-  src/main.rs                 registers every command; applies the saved reader and finder at start-up
-  src/state.rs                AppState: settings, spots, records (the photo list), scanning/cancel flags, image cache
+  src/main.rs                 registers every command; applies the saved reader, finder and the review-work switch at start-up
+  src/state.rs                AppState: settings, spots, records (the photo list), scanning/cancel flags, image cache.
+                              EVERY change to a photo goes through update_record / update_record_if (see section 5)
   src/commands/               THIN. Unpack arguments, call services. Slow work goes through `commands::blocking`.
-    library.rs                start_scan (async), cancel_scan, get_records, clear_records
+    library.rs                start_scan (async), cancel_scan, get_records (async), clear_records
     review.rs                 photo_preview, stamp_views, read_area/read_corner/read_enhanced, ai_read, set_date, confirm, confirm_agreeing,
                               reread_with_neighbors, set_rotation, auto_rotate(_all)
     export.rs                 export_photos (runs in a thread, emits progress), reveal. Holds the EXPORTING flag.
     settings.rs, spots.rs     settings, log, marks/training info; remembered spots
-    teach.rs, finder.rs, crops.rs   teaching the reader, teaching the finder, the "need a quick look" list
+    teach.rs, finder.rs, crops.rs, work.rs   teaching the reader, teaching the finder, the "need a quick look" list, saved review work
   src/services/               THE WORK
     scanner.rs                list images (skips backups and output folders), read them in parallel, batch AI requests, emit scan-* events
     decide.rs                 combine stamp reader + AI into date/source/status (never touches Confirmed/Skipped)
@@ -58,13 +60,15 @@ app/src-tauri/                BACKEND (Tauri 2)
     training.rs               saves crops + boxes when a date is confirmed; the "need a quick look" logic
     teach.rs                  runs the in-app reader training in a thread; saved readers, undo, export of weights
     finder_teach.rs           runs tools/finder/teach_finder.py with the PC's Python; saved finders; remembers progress for the window
+    saved_work.rs             remembers the owner's decisions per photo (work.jsonl) and offers them back after a scan
     marks.rs                  marks.jsonl: every box the user drew and every date confirmed
     settings_store.rs         settings.json (atomic write, bad file kept aside, values sanitized)
     preview.rs, logger.rs     data-URL images; the log file
 app/src/                      FRONTEND (Lit, no decorators)
+  app-shell.ts                the nav rail + the current page + the toast host + the "bring your work back?" box
   pages/                      scan-page, review-page, export-page ("Save"), settings-page
-  components/                 nav-rail, photo-stage, stamp-panel, status-chip, toast-host, teach-card, finder-card, crop-check
-  services/                   api.ts (the ONLY door to Rust, with finder-api.ts and crop-api.ts), types.ts, dates.ts, blobs.ts
+  components/                 nav-rail, photo-stage, stamp-panel, status-chip, toast-host, teach-card, finder-card, crop-check, work-card, work-offer
+  services/                   api.ts (the ONLY door to Rust, with finder-api.ts, crop-api.ts, work-api.ts), types.ts, dates.ts, blobs.ts
   state/store.ts              one small observable store
   theme/                      theme.ts (M3 palette from a seed), shared-styles.ts (layout, typescale), tokens.css
 tools/                        stampnet/ (synth.py, train.py), finder/ (export_finder.py, teach_finder.py), make_icon.py, dev.mjs
@@ -74,7 +78,7 @@ docs/                         ALGORITHM.md, FINDER.md, THIRD-PARTY.md
 
 ## 3. What happens when a folder is read
 
-`start_scan` (async, off the window thread) checks nothing else is running (a save, reader teaching, finder teaching), stores `last_folder`, then `scanner::start`: it lists images (`list_images` skips any folder whose own **name** contains `.emberstamp-` and any folder holding a `.emberstamp-output` marker file), replaces `state.records` with fresh `PhotoRecord`s, clears the image cache, takes **one settings snapshot for the whole scan**, and spawns a thread. The thread reads photos in a rayon pool (all cores but one), each `analyse` calling `ember_core::analyze_image_ex` and then `decide::apply`; photos that want the AI are queued and sent `batch_size` at a time. Events to the window: `scan-started`, `scan-item` (a whole `PhotoRecord`), `scan-progress`, `scan-finished`. After the pool, `consensus::after_scan` runs the neighbour pass. `state.scanning` is the "busy" flag other commands check.
+`start_scan` (async, off the window thread) checks nothing else is running (a save, reader teaching, finder teaching), stores `last_folder`, then `scanner::start`: it lists images (`list_images` skips any folder whose own **name** contains `.emberstamp-` and any folder holding a `.emberstamp-output` marker file), replaces `state.records` with fresh `PhotoRecord`s, clears the image cache, takes **one settings snapshot for the whole scan**, and spawns a thread. The thread reads photos in a rayon pool (all cores but one), each `analyse` calling `ember_core::analyze_image_ex` and then `decide::apply`; photos that want the AI are queued and sent `batch_size` at a time. Events to the window: `scan-started`, `scan-item` (a whole `PhotoRecord`), `scan-progress`, `scan-finished` (`{done, total, cancelled}`). After the pool, `consensus::after_scan` runs the neighbour pass. `state.scanning` is the "busy" flag other commands check. When `scan-finished` arrives (not cancelled), the `work-offer` component asks `work_check`: if remembered decisions match photos in the new list it shows the "bring it back?" box.
 
 A `PhotoRecord` is identified by its **index** in `state.records` - and a new folder replaces the whole list. So anything slow that writes back later must use `AppState::update_record_if(id, path, ..)` (writes only if photo `id` is still that file), never bare `update_record`. This was a real bug class; keep it fixed.
 
@@ -94,8 +98,9 @@ A `PhotoRecord` is identified by its **index** in `state.records` - and a new fo
 
 ## 5. Decisions and why (so you do not undo them by accident)
 
-* **Originals are never changed unless the user chooses *change the originals*, and then a backup of the first, true original is made and verified first and never overwritten.** A copy is never written over its own source, however the folder is spelled (the check compares real files), and two photos with the same name never share one output file.
-* **The user's decisions beat the program's.** A date the user typed or confirmed (`Confirmed`/`Skipped`) is never changed by a scan, a re-read, the AI, the neighbours, a corner click or auto-rotate - even if the slow job finishes *after* the user pressed Enter (`keep_decision`). A box the user draws, or a brightened read the user asks for, may re-read a decided photo (they asked), but not overrule a decision made while it ran.
+* **Originals are never changed unless the user chooses *change the originals*, and then a backup of the first, true original is made and verified first and never overwritten.** A copy is never written over its own source, however the folder is spelled (the check compares real files), and two photos with the same name never share one output file. A photo the user did not turn keeps the orientation tag it had; a photo whose picture was turned drops it (or the turn would apply twice).
+* **The user's decisions beat the program's.** A date the user typed or confirmed (`Confirmed`/`Skipped`) is never changed by a scan, a re-read, the AI, the neighbours, a corner click, auto-rotate, or *bringing saved work back* - even if the slow job finishes *after* the user pressed Enter (`keep_decision`). A box the user draws, or a brightened read the user asks for, may re-read a decided photo (they asked), but not overrule a decision made while it ran.
+* **The user's review work is remembered, and offered back, never forced.** `services/saved_work.rs` writes a line to `work.jsonl` whenever a photo's *decision* (confirmed date, skipped, a turn the user made) changes. The hook is **in `AppState::update_record` / `update_record_if`** - every change to a photo goes through them, so no command has to remember to save, and a change that is not a decision (a reading, an export, a fresh scan's own update) writes nothing. After a scan the window asks `work_check`; only on the user's yes does `work_restore` apply it, skipping any photo already decided this session and any file whose size or modified time changed. The choice was **"ask each time, with an off option"** (`work_mode.txt`, Settings > Your work). **If you add a new way to change a photo's decision, route it through `update_record*` and it is remembered for free; if you bypass them it will not be.**
 * **"Confirm all that agree" and every neighbour feature only act on the user's say-so.** Nothing confirms a date by itself.
 * **The built-in reader and finder are the default and the fallback.** A taught one is installed only after it loads and runs a blank probe; one that fails at start-up is dropped for the built-in; an own finder that fails on a photo falls back to the built-in for that photo; the built-in finder is not even loaded into memory while an own one works.
 * **A taught model replaces the one in use only if it is clearly better on photos it never practised on** (reader: held-out stamps, fixed vs broken; finder: mAP and the program's own recall/extra-box counts), the old one is kept, Undo is one click.
@@ -113,23 +118,25 @@ A `PhotoRecord` is identified by its **index** in `state.records` - and a new fo
 | `settings.json` | all settings | written through a temp file; an unreadable one is renamed `settings.json.bad-<time>`; `save_settings` keeps the backend's `last_folder`/`recursive` and `engine.spots`; values are sanitized |
 | `spots.json` | remembered stamp spots | own file on purpose: the settings screen saves its whole (possibly older) copy |
 | `marks.jsonl` | one JSON line per box drawn (`"t":"mark"`) and per date confirmed (`"t":"date"`) | where on which scan, no pictures; the latest line per photo wins |
+| `work.jsonl` | the user's review decisions: `{p, size, mtime, status, date, rotation}` per change | `p` = lower-cased forward-slash path; `status` is `confirmed`/`skipped`/null; `rotation` only when the user turned it; newest line per photo wins; append-only, compacted atomically when it holds more than twice what it needs |
+| `work_mode.txt` | `off` or `ask` | absent = ask. `off` stops remembering AND offering; what was kept stays until *Forget* |
 | `learn/` | taught readers (`registry`), `folders.txt` (extra labelled folders), `active` | last eight readers kept |
 | `finder/` | `<id>.onnx`, `<id>.pt`, `<id>.json`, `active.txt`, `teach_finder.py`, `run/` | last five finders kept |
 | `teaching/` (default) | `labels.csv`, `boxes.csv`, `crops/` | `labels.csv`: `image,text,photo,date,how` (older files have `file,typed`; the first two columns are what matter). `how` is `read`, `marked`, `enhanced`, `checked`, or (left out of training) `loose`/`check`; a text starting with `?` waits for a look. `boxes.csv`: `photo,width,height,x,y,w,h,rotation,how,date` in the photo's own pixels |
 | `.emberstamp-backups/` | beside the photos | backups made before *change the originals* |
 | `.emberstamp-output` | in an output folder | marker: a scan of a folder above it skips it |
 
-All files are written atomically (temp + rename) - keep it that way. Reading a CSV never fails the app: bad rows are skipped.
+All files are written atomically (temp + rename) or only appended to - keep it that way. Reading a CSV or JSONL never fails the app: bad rows are skipped.
 
 ## 7. The frontend and the design
 
 * **Stack:** Lit with `static properties` + `declare` fields set in the constructor (**no decorators**; `useDefineForClassFields` is off); Material Web (`md-*`) components; TypeScript checked in CI with `tsc --noEmit`.
 * **Never name a method like an `HTMLElement` member** (`remove`, `click`, `focus`, `hidden`, `title`...): it breaks the type check (`remove` did, in `crop-check.ts`).
-* **One door to Rust:** `services/api.ts` (and `finder-api.ts`, `crop-api.ts`, which exist to keep those files small). Types mirror the Rust structs one for one, in **camelCase** (`#[serde(rename_all = "camelCase")]`); when a struct in `model.rs`, `state.rs`, `settings_store.rs`, `finder_teach.rs`, `training.rs` changes, update `types.ts` / the bridge file **in the same commit**.
-* **Events** from Rust: `scan-started|item|progress|finished`, `export-progress|finished`, `teach-progress|finished`, `finder-progress|finished`, `training-error`. A Settings card is destroyed when you leave the page, so anything long-running must **keep its own state in Rust** and let the card ask for it on return (the finder does: `status.progress` / `status.lastFinished`).
+* **One door to Rust:** `services/api.ts` (and `finder-api.ts`, `crop-api.ts`, `work-api.ts`, which exist to keep that file small). Types mirror the Rust structs one for one, in **camelCase** (`#[serde(rename_all = "camelCase")]`); when a struct in `model.rs`, `state.rs`, `settings_store.rs`, `finder_teach.rs`, `training.rs`, `saved_work.rs` changes, update `types.ts` / the bridge file **in the same commit**.
+* **Events** from Rust: `scan-started|item|progress|finished`, `export-progress|finished`, `teach-progress|finished`, `finder-progress|finished`, `training-error`. A Settings card is destroyed when you leave the page, so anything long-running must **keep its own state in Rust** and let the card ask for it on return (the finder does: `status.progress` / `status.lastFinished`). Something that must react whichever page is showing (the "bring your work back?" box) lives in `app-shell.ts` instead.
 * **Images** arrive as base64 `data:` URLs; turn them into `blob:` URLs with `blobs.ts` and `revokeUrl` the old one, or the window leaks memory when paging through hundreds of photos.
 * **Material 3.** Colours come only from `--md-sys-color-*` (set by `theme/theme.ts` from a seed colour; the user picks the seed, light/dark/system). Type, shape and motion come from `theme/tokens.css` and `theme/shared-styles.ts` (`layout`, `typescale`). Use a Material Web component where one exists. Cards are `.card`; inside them a `.block` (surface container, large corner) holds one idea; progress is a stage list + a bar + a Stop button; results say what happened and offer Undo/Close.
-* **Layout:** a navigation rail (Scan, Review, Save, Settings) and one page at a time. **Settings is one column** (max 820 px) with a jump bar and section headings in this order: *Reading* (Stamp spots; Reading the stamp), *Teaching* (How teaching works; 1 Your confirmed stamps; 2 Teach the reader; 3 Teach the stamp finder), *AI helper*, *Appearance*, *Troubleshooting* (last). Teaching is numbered because step 1 feeds 2 and 3; the one switch for keeping pictures lives in step 1 only.
+* **Layout:** a navigation rail (Scan, Review, Save, Settings) and one page at a time. **Settings is one column** (max 820 px) with a jump bar and section headings in this order: *Reading* (Stamp spots; Reading the stamp), *Your work* (Remember my review work), *Teaching* (How teaching works; 1 Your confirmed stamps; 2 Teach the reader; 3 Teach the stamp finder), *AI helper*, *Appearance*, *Troubleshooting* (last). Teaching is numbered because step 1 feeds 2 and 3; the one switch for keeping pictures lives in step 1 only.
 * **Wording:** plain, second person, no jargon without a gloss ("the reader reads the digits; the finder says where the stamp is"). A disabled button always has the reason beside it.
 * **Keyboard first** in Review (see the README). Do not take a key away.
 * **Accessibility basics:** labels on every control, `aria-live="polite"` on progress, visible focus.
@@ -140,34 +147,34 @@ Gemini or OpenRouter, user-chosen, off by default (`ai.mode` off / when unsure /
 
 ## 9. CI, tests, and the honest limits
 
-`.github/workflows/build.yml`: **finder** (use `models/finder.onnx` if committed, else download Will Pike's and export to ONNX; cached) -> **engine** (Linux: `cargo test -p ember-core --release`) and **app** (Windows: `npm install`, `npx tsc --noEmit`, icons, `tauri build`, then the app crate's own tests as an *informational* step) -> **release** (only on `main`, only if all passed; tag `v0.1.<run>`). Docs-only changes (`*.md`, `docs/`) do not trigger a build. On a pull request a failing job posts its error as a comment.
+`.github/workflows/build.yml`: **finder** (use `models/finder.onnx` if committed, else download Will Pike's and export to ONNX; cached) -> **engine** (Linux: `cargo test -p ember-core --release`) and **app** (Windows: `npm install`, `npx tsc --noEmit`, icons, `tauri build`, then the app crate's own tests as an *informational* step) -> **release** (only on `main`, only if all passed; tag `v0.1.<run>`). Docs-only changes (`*.md`, `docs/`) do not trigger a build on a push to `main`; on a pull request every push re-runs the build (and cancels the one running). On a pull request a failing job posts its error as a comment.
 
 Things that are easy to get wrong:
 
 * **Until recently, the app crate's `#[cfg(test)]` code was never compiled by CI** (a release build does not build tests). Any app-crate test written before that has never been run. Treat those tests as unverified, and watch the new informational step's comment.
-* **No agent in this environment has a Rust compiler.** Code is written blind and checked by CI. So: keep changes small, reuse existing patterns, check every method name against the file you are calling (`read_rows`, `weight_for` etc. live in `learn/data.rs`), and read the CI comment on the pull request.
+* **No agent in this environment has a Rust compiler.** Code is written blind and checked by CI. So: keep changes small, reuse existing patterns, check every method name against the file you are calling (`read_rows`, `weight_for` etc. live in `learn/data.rs`), and read the CI comment on the pull request. **A test you write can be the thing that fails** (an exif test wrote to the wrong bytes): check byte offsets and expected values by hand.
 * **The push tool rewrites whole files and mangles literal web addresses** (any scheme-colon-slash-slash-host text becomes a placeholder). Build URLs from parts (`services::ai::endpoint`, `tools/dev.mjs`, the workflow's `TORCH_SCHEME`/`TORCH_HOST`), never put one in a file, and after a push compare the commit's diff against what you meant (only the intended lines should change).
 * **The GitHub connection drops after bursts of calls.** Pace reads and writes, and after a failed push check whether it landed before retrying (a retry can duplicate).
 * Python tests: there is no test runner for `tools/`; test the pure functions by importing the module.
 
 ## 10. Open work (known, not done)
 
-* **Review work is only in memory.** Confirmed dates and turns are lost if a folder is read again or the app closes before saving copies. Saving them per folder (so reading the same folder restores them) is wanted, but it changes what "read again" means - ask the owner.
-* **The file date is set in UTC, not the user's time zone** (the build has no local-time support; enabling a `chrono` feature would fix it), and dates before 1970 are clamped.
-* **EXIF/XMP:** some JPEGs with unusual segment layouts, and PNGs with an existing XMP date, are not handled in every case - read `exif.rs` before trusting a re-save of an already-dated file.
 * **Date-order scoring** for stamps without an apostrophe (`date_parse::order_penalty`) is a heuristic; a regional camera that prints day first with no apostrophe will be *Check*. Do not "fix" it without real scans to measure on.
+* **EXIF/XMP:** the old Exif block is replaced whole when a copy is saved (only the date and the orientation are written; camera make, exposure and GPS are not carried over). A PNG with an existing XMP date is not handled in every case.
 * **A race** between starting a save and starting a scan is closed for the common case but not for two clicks in the same instant.
 * **The finder is the main source of misses.** When it sees no stamp, a correctly read stamp is *Check* (rule 6). Teach it from boxes the user drew.
+* **Why a photo needs a check is only in the log.** Showing the `verdict:` sentence under the date in Review needs a new field on `Analysis` and the matching type; it would answer "why is this clear stamp in review?" without opening the log.
+* **Not yet read line by line:** `layout.rs`, `stamp_map.rs`, `line_finder.rs`, `sevenseg.rs`, `dots.rs`, `logger.rs`, most of `learn/`, `review-page.ts` (re-read after the edits), `store.ts`, `types.ts`.
 * **Nothing has been tried on real scans by an agent.** Anything about real-world accuracy is unmeasured; the reader's reported accuracy is on generated stamps.
 * The README's "reader was fine-tuned on real stamps" refers to the owner's own runs; the base weights in `assets/` are what they are - check `stampnet.txt` for what the bundled file says about itself.
 
 ## 11. Before you open a pull request
 
-1. Does it keep every rule in section 5? Is anything new **optional and off by default**?
+1. Does it keep every rule in section 5? Is anything new **optional and off by default** (unless the owner chose otherwise)?
 2. Did you update the Rust struct, `types.ts`/the bridge, and the settings card **together**?
-3. Did you add a test next to the code (and one for the failure you fixed)?
+3. Did you add a test next to the code (and one for the failure you fixed), and check its expected values by hand?
 4. Did you update this file, the README and the module header if a rule changed?
-5. Did you diff your push against `main` (only intended lines)?
+5. Did you diff your push against the base (only intended lines)?
 6. In the pull request, say plainly: what changed, what you **verified** (and how), what you **did not**, and what the owner should try on a real batch.
 
 ## 12. Glossary
@@ -178,4 +185,4 @@ Things that are easy to get wrong:
 * **CTC** - the way the reader learns to write a variable-length text from a fixed number of columns (blank, 0-9, apostrophe, space). **Confidence** - the probability the reader gives to all texts meaning the chosen date.
 * **Window / corner** - one of the strips along a print edge where a stamp can be. **Spot** - a remembered stamp position on the upright print.
 * **Check / Read / Confirmed** - see the README. **Neighbours** - the photos next to one in the list; a roll is mostly shot on a few days.
-* **Mark** - a box the user drew round a stamp (`M`). **Marks file** - `marks.jsonl`.
+* **Mark** - a box the user drew round a stamp (`M`). **Marks file** - `marks.jsonl`. **Saved work / review work** - the user's own decisions (confirmed dates, photos left undated, turns) kept in `work.jsonl`.
