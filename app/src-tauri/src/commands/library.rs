@@ -1,3 +1,4 @@
+use super::blocking;
 use super::export::EXPORTING;
 use crate::services::{finder_teach, scanner, teach};
 use crate::state::{AppState, PhotoRecord};
@@ -5,9 +6,14 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager, State};
 
-/// Start reading every scan in `folder`. Returns how many files were found.
+/// Start reading every scan in `folder`. Returns how many files were found. Listing a big folder (or one on a
+/// network drive) takes a while, so it runs off the window's thread: the window stays alive meanwhile.
 #[tauri::command]
-pub fn start_scan(app: AppHandle, folder: String, recursive: bool) -> Result<usize, String> {
+pub async fn start_scan(app: AppHandle, folder: String, recursive: bool) -> Result<usize, String> {
+    blocking(move || start_scan_now(app, folder, recursive)).await
+}
+
+fn start_scan_now(app: AppHandle, folder: String, recursive: bool) -> Result<usize, String> {
     let path = PathBuf::from(&folder);
     if !path.is_dir() {
         return Err(format!("{folder} is not a folder"));
@@ -44,9 +50,16 @@ pub fn cancel_scan(state: State<'_, AppState>) {
     state.cancel.store(true, Ordering::SeqCst);
 }
 
+/// Every photo, as the window shows them. Copying thousands of records and turning them into text is not
+/// quick, so it runs off the window's thread.
 #[tauri::command]
-pub fn get_records(state: State<'_, AppState>) -> Vec<PhotoRecord> {
-    state.records.lock().map(|r| r.clone()).unwrap_or_default()
+pub async fn get_records(app: AppHandle) -> Result<Vec<PhotoRecord>, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let all = state.records.lock().map(|r| r.clone()).unwrap_or_default();
+        Ok(all)
+    })
+    .await
 }
 
 #[tauri::command]
