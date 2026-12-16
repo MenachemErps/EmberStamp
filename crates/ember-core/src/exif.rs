@@ -356,14 +356,21 @@ mod tests {
     /// Cameras and phones write big-endian (`MM`) Exif as often as little-endian.
     #[test]
     fn a_big_endian_orientation_is_read() {
+        // "Exif\0\0", then the TIFF block: "MM", 42, the first IFD at 8, one entry (tag 0x0112, SHORT, count 1, value 8), no next IFD.
         let b = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x08\0\0\0\0\0\0".to_vec();
         assert_eq!(read_orientation(&b), Some(8));
-        // an out-of-range value is not an orientation
+        // The value is the FIRST two bytes of the four-byte field: 6 ("Exif\0\0") + 8 (TIFF header) + 2 (entry count) + 8 (tag, type,
+        // count) = 24. An out-of-range value there is not an orientation. (An earlier version of this test wrote to the last two
+        // bytes of the field, which are padding, so it never changed the value it meant to.)
+        let at = 6 + 8 + 2 + 8;
+        assert_eq!(&b[at..at + 2], &[0u8, 8u8], "this is where the value is");
         let mut bad = b.clone();
-        let at = bad.len() - 6;
         bad[at] = 0;
         bad[at + 1] = 9;
         assert_eq!(read_orientation(&bad), None);
+        let mut zero = b.clone();
+        zero[at + 1] = 0;
+        assert_eq!(read_orientation(&zero), None, "0 is not an orientation either");
         // a header that is cut short is just "none"
         assert_eq!(read_orientation(&b[..14]), None);
     }
