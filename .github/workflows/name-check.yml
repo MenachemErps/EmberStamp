@@ -1,0 +1,42 @@
+# TEMPORARY. Lists every place in the repository that still says the old name (Emberstamp) and posts it as a comment on
+# the pull request. It exists only on a branch that is never merged: the code search of the tool used to work on this
+# repository returns nothing, so this is how the whole repository gets searched.
+name: Old name check
+
+on:
+  pull_request:
+    paths: [".github/workflows/name-check.yml"]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  grep:
+    name: Look for the old name
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Search and comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PATTERN='ember[ _-]?stamp|ember-app|EMBERSTAMP'
+          {
+            echo "### Places that still say the old name (case-insensitive; lock files listed separately)"
+            echo
+            echo '```'
+            git grep -n -I -i -E "$PATTERN" -- . ':!Cargo.lock' ':!app/package-lock.json' | cut -c1-230 | head -n 400 || true
+            echo '```'
+            echo
+            echo "Counts per file:"
+            echo '```'
+            git grep -c -I -i -E "$PATTERN" -- . ':!Cargo.lock' ':!app/package-lock.json' || true
+            echo '```'
+            echo
+            echo "Lock files:"
+            echo '```'
+            git grep -n -I -i -E "$PATTERN" -- Cargo.lock app/package-lock.json | head -n 20 || true
+            echo '```'
+          } > comment.md
+          gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --body-file comment.md
