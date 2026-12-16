@@ -71,7 +71,7 @@ export class ExportPage extends LitElement {
       store.exporting = true;
       store.exportSummary = null;
       store.exportProgress = null;
-      store.toast("Saving\u2026");
+      store.toast("Saving…");
       await api.exportPhotos(o, this.includeUnchecked);
     } catch (e) {
       store.exporting = false;
@@ -129,7 +129,7 @@ export class ExportPage extends LitElement {
           ${this.toggle("Set the file's date", "Modified date = photo date (noon, one second apart to keep scan order).", o.setFileTime, (v) => this.set({ setFileTime: v }))}
           ${this.toggle(
             "A folder per year",
-            o.inPlace ? "Not used while you change the originals: they stay where they are." : "Copies go into 1998\\, 1999\\ \u2026",
+            o.inPlace ? "Not used while you change the originals: they stay where they are." : "Copies go into 1998\\, 1999\\ …",
             o.yearFolders,
             (v) => this.set({ yearFolders: v }),
             o.inPlace,
@@ -155,7 +155,7 @@ export class ExportPage extends LitElement {
                 ${sum.outputDir ? html`<md-outlined-button @click=${() => void api.reveal(sum.outputDir ?? "").catch((e) => store.fail(e))}><md-icon slot="icon">folder_open</md-icon>Open folder</md-outlined-button>` : nothing}
                 <div>
                   ${sum.results.filter((r) => r.error || r.note).slice(0, 50).map(
-                    (r) => html`<div class="result body-small"><b>${r.source.split(/[\\\\/]/).pop()}</b>
+                    (r) => html`<div class="result body-small"><b>${r.source.split(/[\\/]/).pop()}</b>
                       <span class=${r.error ? "err" : "muted"}>${r.error ?? r.note}</span></div>`,
                   )}
                 </div>`
