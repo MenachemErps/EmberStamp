@@ -260,7 +260,7 @@ This is a snapshot. Look the facts up again (open pull requests, the newest rele
   * backs up everything it keeps (#44) and copies the old Emberstamp data once on first start (#36, made robust in #39);
   * is licensed AGPL-3.0-or-later (#47, plus `LICENSE` and `NOTICE` uploaded by the owner through GitHub);
   * has its lock files committed by a CI job (#34).
-* **How it was checked:** each of those pull requests had green CI (engine tests, the finder-model job, the Windows build with its type check and the reasons-card test, and the app crate's own tests, which only speak up when they fail) and had its diff read against what was meant. That is reading and compiling, not running.
+* **How it was checked:** the rule is to merge only a green build with no failure comment (the finder-model job, the engine tests, and the Windows job with its type check, the reasons-card test and the app crate's own tests, which only speak up when they fail), after reading each diff against what was meant. That is reading and compiling, not running. Pull requests #36 to #51 were each checked that way when they were merged; earlier ones were not re-checked for this snapshot.
 * **What has NOT been checked:** anything on real scans by an agent; how the window looks; the one-time data copy on a real PC; **Use it anyway** on a real finder run; the Ultralytics training and the ONNX export end to end; what Windows SmartScreen says about the installer; whether both installer files are attached to each release (the tools cannot list a release's files).
 * **The one real-photo number so far**, from the owner's own finder run on 30 test photos: the score went from 4% to 65% and stamps found from 3% to 63%, and the run still said "No clear improvement" without saying why. The most likely cause is the rule on boxes where there is no stamp (a finder that finds far more stamps usually also draws some wrong boxes), but the screenshot did not show that number, so it is unconfirmed. #45 makes the card name the rule that failed.
 * **Waiting on the owner:** install the newest release; start it once and look at Settings (the taught readers and finders, and Your work) to confirm the old data was copied; run Teach the stamp finder again and say what the card says; uninstall Emberstamp only after that, without ticking "delete app data"; delete the old branches; decide about signing before sharing the program widely.
@@ -269,20 +269,31 @@ This is a snapshot. Look the facts up again (open pull requests, the newest rele
 
 ## 14. How it got here, and what went wrong on the way
 
-### The pull requests that matter (all merged unless it says closed)
+### The pull requests, #12 to #51 (titles checked against GitHub's list; all merged unless it says closed)
 
 | # | What | Worth knowing |
 |---|---|---|
+| 12 | Fixed "cannot read properties of undefined (reading id)" after confirming | |
+| 13 | Finder teaching in the app; the built-in finder stays the default | |
+| 14 | Finder review: export like the build, stale label cache, learning rate, Stop really stops, no overlapping runs, honest wording | |
+| 15 | Finder data: a box you drew counts even when you typed the date; the finder's own boxes are no longer "marked"; an honest score; the run survives leaving Settings | |
+| 16 | Crops that need a quick look: trust a box you drew, check the rest in the app | stacked on #15 |
+| 17 | Audit 1: exports never overwrite the original or each other; reading a folder no longer freezes the window; settings cannot put back an old folder | |
+| 18 | Settings: clear sections, one switch for confirmed stamps, teaching in three numbered steps | |
 | 19 | Audit 2: the settings file is kept safe, slow jobs cannot write onto another photo, a confirmed date is never changed by a corner click or a slow read | |
 | 20, 21 | Saved review work | #20 was stacked on #19 and merged into the leftover branch `fix/audit-2`, not into `main`; #21 landed it for real, with one test count fixed (303 lines, not 304) |
-| 22 | Re-reading a folder no longer keeps last time's records; the Scan page stopped saying originals are never changed | |
-| 28 | (closed) `train.py` checks accuracy before writing files | Not merged on purpose: it is under `tools/stampnet/**` (section 9) |
-| 29 | | A call that reported failure had in fact created this pull request; a retry would have made a duplicate |
+| 22 | Re-reading a folder no longer keeps last time's records; the Scan page tells the truth about originals | |
+| 23 | Review: Ctrl+B prefers a date you can lean on; keys inside the "bring your work back" box are left to it; the temporary names of `atomic_write` | |
+| 24 | CI: keep the exact library versions each build used (`Cargo.lock` and `package-lock.json`) as a downloadable artifact | |
+| 25 | Saved work: a restored date keeps its source; the Save page greys out the options that do nothing when changing the originals | |
+| 26 | Added a `.gitignore` (there was none) | |
+| 27, 31, 35, 37, 42, 46, 48, 51 | Documentation (ALGORITHM.md, README, AGENTS.md, THIRD-PARTY.md) | |
+| 28 | (closed) `train.py`: a reader that is not good enough leaves no files behind (the accuracy check runs before anything is written) | Not merged on purpose: it is under `tools/stampnet/**` (section 9) |
+| 29 | AGENTS.md: the train-reader warning, how to keep the GitHub connector alive, the stacked-PR trap | A call that reported failure had in fact created a pull request; a retry would have made a duplicate |
 | 30 | The finder run says which device it uses and warns about an NVIDIA card PyTorch cannot use | |
-| 32 | AGENTS.md: the GitHub connection advice corrected | |
-| 33 | The "why it is waiting for you" line in Review | Its first CI run failed on a test that reset a global log level |
-| 34 | A CI job that commits the lock files once | Worked first time: `Cargo.lock` (5,403 lines) and `app/package-lock.json` (1,482 lines) |
-| 35, 37, 42, 46, 48, 51 | Documentation | |
+| 32 | AGENTS.md: the connector advice corrected (waiting does not help), CI is not to be waited for | |
+| 33 | The "why it is waiting for you" line in Review, with the log off too | Its first CI run failed on a test that reset a global log level |
+| 34 | CI: commit `Cargo.lock` and `app/package-lock.json` once, automatically, from the last good `main` build | `Cargo.lock` is in the repository now (it still names the old package, section 5) |
 | 36 | The rename Emberstamp -> RetroDate | Includes `migrate.rs` |
 | 38 | (closed) a throwaway `git grep` for the old name | Found the logo tooltip that still said Emberstamp (fixed in #40) |
 | 39 | The one-time data copy also works when the new folder exists but is empty, and rewrites old paths in every text file | |
@@ -294,7 +305,7 @@ This is a snapshot. Look the facts up again (open pull requests, the newest rele
 | 49 | (closed) a throwaway licence audit | 515 crates, all permissive (section 5) |
 | 50 | Small cleanups: the licence in `app/package.json`, `why` in `types.ts`, the reasons-card test, `NOTICE` no longer starts a build | |
 
-Older pull requests (below #19) are in GitHub's list.
+Pull requests below #12 are in GitHub's list.
 
 ### Bugs and near-misses worth remembering
 
