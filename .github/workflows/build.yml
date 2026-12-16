@@ -6,6 +6,8 @@
 #   app     - the Windows program (installer + portable exe), in parallel with engine. It also runs the APP crate's own
 #             tests (informational for now: a failure is posted on the pull request but does not stop the release).
 #             A release build does not compile #[cfg(test)] code, so before this step those tests were never even compiled.
+#             It also keeps the exact library versions the build used (Cargo.lock, app/package-lock.json) as an artifact,
+#             because neither file is committed and so every build otherwise picks the newest versions that fit.
 #   release - only on main, only if all three passed: publishes the exe files as the latest release
 # Docs-only changes do not trigger a build. On a pull request, a failing job posts its error
 # as a comment so it can be read without opening the logs. If the finder cannot be fetched the
@@ -223,6 +225,14 @@ jobs:
             echo '</details>'
           } > comment.md
           gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --body-file comment.md
+      - name: Keep the exact library versions this build used
+        uses: actions/upload-artifact@v4
+        with:
+          name: lockfiles
+          path: |
+            Cargo.lock
+            app/package-lock.json
+          if-no-files-found: warn
       - name: Collect the program
         shell: bash
         run: |
@@ -256,5 +266,5 @@ jobs:
           body: |
             Built from ${{ github.sha }} after the engine tests passed.
 
-            * **Emberstamp_…_x64-setup.exe** - installs for your user (no admin needed).
+            * **Emberstamp_…_x64-setup.exe** - installs for your user (no admin).
             * **Emberstamp-portable.exe** - runs without installing (uses the WebView2 runtime that Windows 10/11 already have).
