@@ -1,6 +1,6 @@
 [package]
 name = "ember-core"
-description = "Emberstamp engine: finds and reads the orange date stamp on scanned film prints."
+description = "RetroDate engine: finds and reads the orange date stamp on scanned film prints."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
