@@ -89,7 +89,7 @@ impl Params {
     /// Read an `ESN1` reader file (the format `stampnet.rs` loads).
     pub fn from_esn1(b: &[u8]) -> Result<Params, String> {
         if b.len() < 8 || &b[..4] != b"ESN1" {
-            return Err("that is not an Emberstamp reader file".to_string());
+            return Err("that is not a RetroDate reader file".to_string());
         }
         let mut pos = 4usize;
         let n = u32_at(b, &mut pos).ok_or_else(|| "the reader file is cut short".to_string())?;
