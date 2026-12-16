@@ -5,7 +5,8 @@ teach_finder.py - teach the stamp finder (the YOLO model that says WHERE the sta
 RetroDate writes boxes.csv next to labels.csv in its teaching folder: for every photo you confirm, where on the
 whole photo the stamp is. This script turns those boxes into a training set, fine-tunes the finder from where it
 is now (it never starts from scratch), tests the old and the new finder on photos neither trained on, and
-only writes finder.onnx when the new one is clearly better.
+writes finder.onnx. The program only switches to it by itself when the new one is clearly better; when it is not,
+the report says which rule it failed, and the program offers "Use it anyway".
 
     python teach_finder.py "<teaching folder>"
     python teach_finder.py "<teaching folder>" --prepare-only      # just build and check the training set
@@ -23,9 +24,9 @@ What it reads and writes:
   * Everything goes into --out (default: finder_run next to this script):
       dataset/            the training set (shrunk copies of your photos + one label file each)
       train/weights/      last.pt is saved after every round, best.pt whenever it improves (so a stop loses little)
-      report.txt          old finder vs new finder on the test photos
+      report.txt          old finder vs new finder on the test photos, and why it was or was not clearly better
       result.json         the same numbers, for the app
-      finder.onnx         only when the new finder is clearly better than the old one (see BETTER_MAP50 below)
+      finder.onnx         the new finder, written whether or not it was clearly better (see judge() below)
 
 Three groups of photos, chosen by a fixed formula on the photo's file name (so adding photos never moves one across):
   * test  - one photo in five. Never used for anything but the final before/after score. Same photos the app
@@ -57,7 +58,7 @@ MAX_SIDE = 1280          # photos are shrunk to this long side for training (the
 # MIN_TRAIN counts the train and tune photos together (the app counts them together too).
 MIN_TRAIN, MIN_TEST = 60, 20
 MIN_TUNE = 5             # fewer than this and there is nothing to pick the best round with
-# The new finder only replaces the old one when it is clearly better on photos neither trained on:
+# The new finder is only switched on by itself when it is clearly better on photos neither trained on:
 BETTER_MAP50 = 0.01      # mAP@0.5 must go up by at least this much ...
 RECALL_SLACK = 0.01      # ... the share of stamps it finds (at the app's confidence) may not drop by more than this ...
 EXTRA_SLACK = 0.10       # ... and the boxes per photo that are NOT on a stamp may not rise by more than this
@@ -395,6 +396,47 @@ def metrics_line(m):
     return {k: round(float(v), 4) for k, v in m.items() if k != "app"}
 
 
+def pct(v: float) -> str:
+    return f"{v * 100:.0f}%"
+
+
+def judge(before: dict, after: dict):
+    """Is the new finder clearly better than the old one? Returns (better, reasons): `reasons` says, in words, every
+    rule it failed (empty when it is clearly better), so the report can say WHY instead of only 'no'. The program
+    switches to the new finder by itself only when `better` is true; otherwise it offers 'Use it anyway'."""
+    reasons = []
+    if after["map50"] < before["map50"] + BETTER_MAP50:
+        reasons.append(
+            f"its score went from {pct(before['map50'])} to {pct(after['map50'])}, and it has to go up by at least {pct(BETTER_MAP50)}"
+        )
+    if before["app"] and after["app"]:
+        if after["recall"] < before["recall"] - RECALL_SLACK:
+            reasons.append(f"it finds fewer of your stamps ({pct(after['recall'])} of them, it was {pct(before['recall'])})")
+        if after["extra"] > before["extra"] + EXTRA_SLACK:
+            reasons.append(
+                f"it puts more boxes where there is no stamp ({after['extra']:.2f} per photo, it was {before['extra']:.2f}; "
+                f"it may go up by at most {EXTRA_SLACK:.2f})"
+            )
+    else:
+        if after["recall"] < before["recall"] - RECALL_SLACK:
+            reasons.append(f"it finds fewer of your stamps ({pct(after['recall'])} of them, it was {pct(before['recall'])})")
+        if after["precision"] < before["precision"] - PRECISION_SLACK:
+            reasons.append(f"its boxes are right less often ({pct(after['precision'])}, it was {pct(before['precision'])})")
+    return (not reasons, reasons)
+
+
+def verdict_text(better: bool, reasons, before: dict, after: dict) -> str:
+    """The sentence the report and the app show."""
+    if better:
+        return "The new finder is clearly better on the test photos."
+    text = "The new finder is NOT clearly better on the test photos, because " + "; and ".join(reasons) + "."
+    if after["map50"] > before["map50"]:
+        text += " Its score is higher, though, so you can still choose to use it anyway."
+    else:
+        text += " More photos with boxes you drew (M in Review) usually help most."
+    return text
+
+
 def batch_sizes(first: int):
     """The batch size to try, then smaller ones if the graphics card runs out of memory."""
     out = []
@@ -556,14 +598,8 @@ def main():
     print("Testing the new finder on the same test photos ...", flush=True)
     after = score(best, data_yaml, a.imgsz, a.batch, out, "test_after")
 
-    if before["app"] and after["app"]:
-        safe = after["recall"] >= before["recall"] - RECALL_SLACK and after["extra"] <= before["extra"] + EXTRA_SLACK
-    else:
-        safe = after["recall"] >= before["recall"] - RECALL_SLACK and after["precision"] >= before["precision"] - PRECISION_SLACK
-    better = after["map50"] >= before["map50"] + BETTER_MAP50 and safe
-    verdict = ("The new finder is clearly better on the test photos." if better else
-               "The new finder is NOT clearly better on the test photos, so no finder.onnx was written and nothing changes. "
-               "More photos with boxes you drew (M in Review) usually help most.")
+    better, reasons = judge(before, after)
+    verdict = verdict_text(better, reasons, before, after)
     rows = ["map50", "map", "precision", "recall"] + (["extra"] if before["app"] and after["app"] else [])
     lines = [
         f"Test photos: {n['test']} (never trained on, never used to pick a round). "
@@ -580,24 +616,25 @@ def main():
     (out / "report.txt").write_text(report, encoding="utf-8")
     print(report, flush=True)
 
+    # The new finder is exported whether or not it was clearly better: the program only switches to it by itself when
+    # it was, but the owner can choose "Use it anyway" - which needs the file.
     wrote = False
     export_error = ""
-    if better:
-        say("STAGE", "export|Saving the new finder")
-        print("Exporting to ONNX (the format the app runs) ...", flush=True)
-        try:
-            exported = export_onnx(best, a.imgsz)
-            target = out / "finder.onnx"
-            shutil.copyfile(exported, target)
-            wrote = True
-            print(f"Done: {target}", flush=True)
-        except Exception as e:  # the teaching worked; do not lose that news
-            export_error = str(e)
-            print(export_error, flush=True)
+    say("STAGE", "export|Saving the new finder")
+    print("Exporting to ONNX (the format the app runs) ...", flush=True)
+    try:
+        exported = export_onnx(best, a.imgsz)
+        target = out / "finder.onnx"
+        shutil.copyfile(exported, target)
+        wrote = True
+        print(f"Done: {target}", flush=True)
+    except Exception as e:  # the teaching worked; do not lose that news
+        export_error = str(e)
+        print(export_error, flush=True)
     (out / "result.json").write_text(json.dumps({
         "trainPhotos": n["train"] + n["tune"], "tunePhotos": n["tune"], "testPhotos": n["test"],
         "before": metrics_line(before), "after": metrics_line(after),
-        "better": bool(better), "onnx": wrote, "exportError": export_error, "base": str(base),
+        "better": bool(better), "reasons": reasons, "onnx": wrote, "exportError": export_error, "base": str(base),
         "minutes": round((time.time() - started) / 60, 1), "message": verdict,
     }, indent=2), encoding="utf-8")
 
