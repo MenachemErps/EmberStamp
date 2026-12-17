@@ -37,11 +37,18 @@ pub fn apply(rec: &mut PhotoRecord, settings: &Settings) {
             (None, DateSource::None, st)
         }
     };
-    // A date that came only from a brightened copy of the stamp (the optional brightened read), or that the
-    // neighbouring photos' dates helped the reader choose (a second read with hints), is never accepted on
-    // its own: it waits for a check even when the AI read the same date, because the reader could not read
-    // that stamp by itself. (A date only the AI read is a different case and keeps its rule.)
-    let helped = rec.enhanced.is_some() || rec.hinted;
+    // A date that came only from a brightened copy of the stamp (the optional brightened read), that the
+    // neighbouring photos' dates helped the reader choose (a second read with hints), or that the reader read with no
+    // brightness measure at all, is never accepted on its own: it waits for a check even when the AI read the same date,
+    // because the reader could not read that stamp by itself. (A date only the AI read is a different case and keeps its
+    // rule.)
+    //
+    // "No brightness measure" is a best reading whose `strength` is exactly 0: the engine gives that to a reading from the
+    // second look (a corner window read like a click, a stamp-sized box slid along a strip) and from the rescue search, which
+    // it never marks ok because you confirm them (README: "A reading from the second look is never marked Read by itself").
+    // A reading found in a window has a glow, so its strength is above 0.
+    let unmeasured = rec.analysis.as_ref().and_then(|a| a.best.as_ref()).map_or(false, |b| b.strength <= 0.0);
+    let helped = rec.enhanced.is_some() || rec.hinted || unmeasured;
     let status = if helped && status == ReviewStatus::Ok && source != DateSource::Ai { ReviewStatus::Check } else { status };
     rec.date = date;
     rec.source = source;
@@ -114,6 +121,14 @@ mod tests {
         r
     }
 
+    /// The same, with the best reading's strength set (0 = no brightness measure: a reading from the second look).
+    fn photo_with_strength(date: &str, conf: f32, status: Status, ai_date: Option<&str>, strength: f32) -> PhotoRecord {
+        let mut r = photo(date, conf, status, ai_date, false);
+        let a = r.analysis.as_mut().expect("an analysis");
+        a.best.as_mut().expect("a best reading").strength = strength;
+        r
+    }
+
     #[test]
     fn a_brightened_only_date_is_check_never_ok() {
         let s = Settings::default();
@@ -134,6 +149,34 @@ mod tests {
         let mut without = photo("1998-07-15", 0.5, Status::Check, Some("1998-07-15"), false);
         apply(&mut without, &s);
         assert_eq!(without.status, ReviewStatus::Ok);
+    }
+
+    /// A reading from the second look or the rescue search has strength 0 (no brightness measure): the engine never marks it ok,
+    /// and an AI that happens to read the same date does not change that. The same reading WITH a glow is accepted as before.
+    #[test]
+    fn an_ai_that_agrees_does_not_make_a_second_look_date_ok() {
+        let s = Settings::default();
+        let mut second_look = photo_with_strength("1998-07-15", 0.5, Status::Check, Some("1998-07-15"), 0.0);
+        apply(&mut second_look, &s);
+        assert_eq!(second_look.status, ReviewStatus::Check, "a second-look date waits for you even when the AI agrees");
+        assert_eq!(second_look.date.as_deref(), Some("1998-07-15"), "the date is still offered");
+        assert_eq!(second_look.source, DateSource::StampAi, "and still says both read it");
+        // a reading found in a window has a glow, so it is accepted as before
+        let mut measured = photo_with_strength("1998-07-15", 0.5, Status::Check, Some("1998-07-15"), 0.4);
+        apply(&mut measured, &s);
+        assert_eq!(measured.status, ReviewStatus::Ok);
+        // trusting AI-only dates changes nothing here: the date is not AI-only
+        let mut trusting = Settings::default();
+        trusting.ai.trust_ai = true;
+        let mut again = photo_with_strength("1998-07-15", 0.5, Status::Check, Some("1998-07-15"), 0.0);
+        apply(&mut again, &trusting);
+        assert_eq!(again.status, ReviewStatus::Check);
+        // a date only the AI read keeps its own rule (trust_ai), whatever the stamp reader's best reading is
+        let mut ai_only = with_best(reading_json("7 1", None, 0.2), Status::Check);
+        ai_only.analysis.as_mut().unwrap().best.as_mut().unwrap().strength = 0.0;
+        ai_only.ai = Some(AiReading { date: Some("1998-07-15".to_string()), ..Default::default() });
+        apply(&mut ai_only, &trusting);
+        assert_eq!((ai_only.status, ai_only.source), (ReviewStatus::Ok, DateSource::Ai));
     }
 
     #[test]
