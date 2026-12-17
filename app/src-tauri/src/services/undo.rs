@@ -124,7 +124,9 @@ pub fn new_group() -> u64 {
 }
 
 /// Remember a decision: `before` is how the photo stood, `after` is the photo as the decision left it. A decision that
-/// changed nothing (the same date typed again) is not remembered. Returns whether it was.
+/// changed nothing (the same date typed again) is not remembered. Returns whether it was - and ONLY a remembered decision
+/// may be announced to the window: Undo takes back the most recent remembered one, so offering it for a decision that was
+/// not remembered would undo some other photo's.
 pub fn record(group: u64, before: Snapshot, after: &PhotoRecord) -> bool {
     if !changed(&before, after) {
         return false;
@@ -294,6 +296,23 @@ mod tests {
         // only the neighbours' note or swap differs: nothing to put back that matters
         let before = Snapshot { swapped: true, ..snapshot(&r) };
         assert!(!changed(&before, &r));
+    }
+
+    /// Pressing Enter on a photo that is already confirmed used to show an Undo bar anyway; the bar was for a decision that
+    /// had not been remembered, so Undo undid some OTHER photo's. `record` now says which it was, and the command only
+    /// announces a remembered one. (This is the one test that uses the program-wide memory; it only adds to it, and no other
+    /// test reads it.)
+    #[test]
+    fn record_says_whether_it_remembered_the_decision() {
+        let mut r = photo(0, "a.jpg");
+        r.date = Some("1998-07-15".into());
+        r.status = ReviewStatus::Confirmed;
+        r.source = DateSource::Manual;
+        // confirming a photo that is already confirmed as it stands: nothing to put back, nothing remembered
+        assert!(!record(new_group(), snapshot(&r), &r));
+        // confirming a photo that was waiting for a check: remembered
+        let before = Snapshot { status: ReviewStatus::Check, ..snapshot(&r) };
+        assert!(record(new_group(), before, &r));
     }
 
     #[test]
