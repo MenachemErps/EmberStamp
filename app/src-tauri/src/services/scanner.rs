@@ -276,22 +276,20 @@ fn mark_unasked(app: &AppHandle, batch: &[Pending], why: &str, settings: &Settin
     }
 }
 
-/// One AI request for several photos; each updated photo is sent as a `scan-item` event.
-/// Counts as one call against the AI call limit. Whatever goes wrong - the limit, a crash, an answer for fewer photos
-/// than were sent - every photo in the batch ends up with an answer or a reason, none are dropped.
+/// The AI request(s) for several photos; each updated photo is sent as a `scan-item` event.
+/// Every request that is really made takes one place in the AI call limit: a batch is usually one request, but one that
+/// has more pictures than a request carries is several, and one the provider turns away is sent again in pieces. Once the
+/// limit is used up the rest are not sent, and each photo not sent says so. Whatever goes wrong - the limit, a crash, an
+/// answer for fewer photos than were sent - every photo in the batch ends up with an answer or a reason, none are dropped.
 fn send_batch(app: &AppHandle, batch: Vec<Pending>, settings: &Settings) {
     if batch.is_empty() {
         return;
     }
     let state = app.state::<AppState>();
     let limit = settings.ai.max_calls;
-    if !take_ai_call(&state, limit) {
-        logger::write(1, &format!("AI: the call limit ({limit}) is reached, so a request for {} photos was not sent", batch.len()));
-        mark_unasked(app, &batch, &format!("The AI call limit ({limit}) for this scan was reached, so this photo was not asked."), settings);
-        return;
-    }
     let photos: Vec<ai::BatchPhoto> = batch.iter().map(|p| ai::BatchPhoto { windows: &p.windows, jpegs: &p.jpegs }).collect();
-    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ai::read_batch(&photos, &settings.ai, &settings.engine)));
+    let allow = || take_ai_call(&state, limit);
+    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ai::read_batch_limited(&photos, &settings.ai, &settings.engine, &allow)));
     let mut readings: Vec<AiReading> = match asked {
         Ok(r) => r,
         Err(_) => {
@@ -304,11 +302,20 @@ fn send_batch(app: &AppHandle, batch: Vec<Pending>, settings: &Settings) {
         readings.push(AiReading { error: Some("The AI gave no answer for this photo.".to_string()), ..Default::default() });
     }
     readings.truncate(batch.len());
+    // a photo whose request the limit did not allow says so in the scan's own words
+    let not_sent = readings.iter().filter(|r| r.error.as_deref() == Some(ai::CALL_LIMIT)).count();
+    if not_sent > 0 {
+        logger::write(1, &format!("AI: the call limit ({limit}) is reached, so {not_sent} of {} photos were not sent", batch.len()));
+        let why = format!("The AI call limit ({limit}) for this scan was reached, so this photo was not asked.");
+        for r in readings.iter_mut().filter(|r| r.error.as_deref() == Some(ai::CALL_LIMIT)) {
+            r.error = Some(why.clone());
+        }
+    }
     logger::note(1, || {
         let with_date = readings.iter().filter(|r| r.date.is_some()).count();
         let first_error = readings.iter().find_map(|r| r.error.as_deref());
         format!(
-            "AI: one request for {} photos ({:?}, {}) -> {} with a date{}",
+            "AI: {} photos asked ({:?}, {}) -> {} with a date{}",
             batch.len(),
             settings.ai.provider,
             settings.ai.model(),

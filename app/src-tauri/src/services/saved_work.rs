@@ -5,7 +5,9 @@
 //!
 //! What is kept, in `work.jsonl` in the config folder, one line per change, newest line per photo wins:
 //! * the photo's path (lower-cased, forward slashes), its size and its modified time - so a file that has changed since is
-//!   never restored onto;
+//!   never restored onto. The time is kept to the nanosecond (`mtime_ns`) as well as in whole seconds (`mtime`): a photo
+//!   replaced by another file of the same size within the same second would otherwise still match. Lines written before
+//!   `mtime_ns` existed have only the seconds, and are compared by those;
 //! * your decision: `confirmed` with its date, or `skipped` (left without a date), and/or the turn you gave it by hand.
 //! Nothing else: not what the reader read, not what the AI said. A photo you had not decided about is read fresh, so a
 //! better reader or new settings still help it.
@@ -85,7 +87,10 @@ pub fn decision_of(r: &PhotoRecord) -> Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     size: u64,
+    /// Modified time, whole seconds.
     mtime: u64,
+    /// Modified time, nanoseconds (`None` for a line written before it was kept: such a line is compared by `mtime` alone).
+    mtime_ns: Option<u64>,
     status: Option<String>,
     date: Option<String>,
     rotation: Option<u16>,
@@ -95,6 +100,11 @@ impl Entry {
     fn decided(&self) -> bool {
         self.status.is_some() || self.rotation.is_some()
     }
+
+    /// Is the file the one this was remembered for? Same size, same modified time - to the nanosecond when that was kept.
+    fn is_for(&self, now: &Stamp) -> bool {
+        self.size == now.size && self.mtime == now.secs && self.mtime_ns.map_or(true, |n| n == now.nanos)
+    }
 }
 
 /// A photo's path in a form that is the same however it was written (slashes, capital letters).
@@ -102,11 +112,21 @@ fn key(path: &str) -> String {
     path.trim().replace('\\', "/").to_lowercase()
 }
 
-/// Size and modified time (seconds) of a file now, or `None` when it cannot be read.
-fn stamp(path: &str) -> Option<(u64, u64)> {
+/// What a file looks like now: its size and its modified time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    /// Whole seconds since 1970.
+    secs: u64,
+    /// Nanoseconds since 1970.
+    nanos: u64,
+}
+
+/// Size and modified time of a file now, or `None` when it cannot be read.
+fn stamp(path: &str) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
-    let t = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    Some((m.len(), t))
+    let t = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(Stamp { size: m.len(), secs: t.as_secs(), nanos: u64::try_from(t.as_nanos()).ok()? })
 }
 
 fn read_off(dir: &Path) -> bool {
@@ -149,9 +169,12 @@ pub fn record(dir: &Path, rec: &PhotoRecord) {
     if is_off() {
         return;
     }
-    let Some((size, mtime)) = stamp(&rec.path) else { return };
+    let Some(now) = stamp(&rec.path) else { return };
     let d = decision_of(rec);
-    append(dir, &json!({ "p": key(&rec.path), "size": size, "mtime": mtime, "status": d.status, "date": d.date, "rotation": d.rotation }));
+    append(
+        dir,
+        &json!({ "p": key(&rec.path), "size": now.size, "mtime": now.secs, "mtime_ns": now.nanos, "status": d.status, "date": d.date, "rotation": d.rotation }),
+    );
 }
 
 /// Every line of the file folded into the newest state per photo, and how many lines there were.
@@ -173,6 +196,7 @@ fn load(dir: &Path) -> (HashMap<String, Entry>, usize) {
             Entry {
                 size: v.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
                 mtime: v.get("mtime").and_then(|x| x.as_u64()).unwrap_or(0),
+                mtime_ns: v.get("mtime_ns").and_then(|x| x.as_u64()),
                 status,
                 date,
                 rotation,
@@ -192,7 +216,9 @@ fn compact(dir: &Path) {
     }
     let mut out = String::new();
     for (p, e) in map.iter().filter(|(_, e)| e.decided()) {
-        out.push_str(&json!({ "p": p, "size": e.size, "mtime": e.mtime, "status": e.status, "date": e.date, "rotation": e.rotation }).to_string());
+        out.push_str(
+            &json!({ "p": p, "size": e.size, "mtime": e.mtime, "mtime_ns": e.mtime_ns, "status": e.status, "date": e.date, "rotation": e.rotation }).to_string(),
+        );
         out.push('\n');
     }
     if let Err(e) = registry::atomic_write(&dir.join(FILE), out.as_bytes()) {
@@ -264,7 +290,7 @@ pub fn check(state: &AppState) -> Option<Offer> {
     let mut offer = Offer::default();
     for c in candidates(state, &map) {
         // a file that has changed since is left alone
-        if stamp(&c.path) != Some((c.entry.size, c.entry.mtime)) {
+        if !stamp(&c.path).map_or(false, |now| c.entry.is_for(&now)) {
             continue;
         }
         offer.add(&c);
@@ -278,7 +304,7 @@ fn restore_into(state: &AppState) -> Result<Offer, String> {
     let (map, _) = load(&state.config_dir);
     let mut done = Offer::default();
     for c in candidates(state, &map) {
-        if stamp(&c.path) != Some((c.entry.size, c.entry.mtime)) {
+        if !stamp(&c.path).map_or(false, |now| c.entry.is_for(&now)) {
             continue;
         }
         let e = c.entry.clone();
@@ -504,6 +530,53 @@ mod tests {
         assert_eq!((rc.rotation, rc.rotation_by), (270, RotationSource::Manual));
         assert_eq!(st.record(3).unwrap().status, ReviewStatus::Pending);
         // nothing left to offer
+        assert!(check(&st).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A photo replaced by another file of the SAME size within the same second looks the same to a size-and-seconds check.
+    /// The modified time is kept to the nanosecond, so it is told apart.
+    #[test]
+    fn a_photo_replaced_within_the_same_second_is_not_restored_onto() {
+        let dir = temp("subsecond");
+        let a = photo(&dir, "a.jpg", b"aaaa");
+        let st = state_with(&dir, &[a.clone()]);
+        st.update_record(0, |r| {
+            r.status = ReviewStatus::Confirmed;
+            r.date = Some("1998-07-15".into());
+        })
+        .unwrap();
+        // the folder is read again; the file has not changed, so the work is offered
+        *st.records.lock().unwrap() = vec![PhotoRecord::new(0, PathBuf::from(&a))];
+        assert!(check(&st).is_some(), "an unchanged file is offered");
+
+        // the file is replaced by another of the same size a millisecond later
+        let before = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&a).unwrap();
+        f.set_modified(before + std::time::Duration::from_millis(1)).unwrap();
+        drop(f);
+        assert_eq!(std::fs::metadata(&a).unwrap().len(), 4, "the same size");
+        assert!(check(&st).is_none(), "a file changed within the same second is not offered");
+        let done = restore_into(&st).unwrap();
+        assert_eq!(done.total, 0, "and nothing is put back on it");
+        assert_eq!(st.record(0).unwrap().status, ReviewStatus::Pending);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lines written before the nanoseconds were kept have only the seconds: they must still match their unchanged file.
+    #[test]
+    fn a_line_from_before_the_nanoseconds_were_kept_is_compared_by_the_seconds() {
+        let dir = temp("legacy");
+        let a = photo(&dir, "a.jpg", b"aaaa");
+        let now = stamp(&a).unwrap();
+        let line = json!({ "p": key(&a), "size": now.size, "mtime": now.secs, "status": "confirmed", "date": "1998-07-15", "rotation": null });
+        std::fs::write(dir.join(FILE), format!("{line}\n")).unwrap();
+        let (map, _) = load(&dir);
+        assert_eq!(map.get(&key(&a)).unwrap().mtime_ns, None, "an old line has no nanoseconds");
+        let st = state_with(&dir, &[a.clone()]);
+        assert!(check(&st).is_some(), "an old line still matches its unchanged file");
+        // a different size does not match, as before
+        std::fs::write(&a, b"aaaa-changed").unwrap();
         assert!(check(&st).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

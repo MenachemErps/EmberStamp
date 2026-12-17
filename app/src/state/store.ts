@@ -6,7 +6,7 @@
 // photos, so the app got slower and slower the further a big scan went. Records are now updated in
 // place straight away, and the pages are told at most once per frame.
 
-import { api, errorText, events } from "../services/api";
+import { api, errorText, events, setPhotoPathResolver } from "../services/api";
 import type { ExportProgress, ExportSummary, PhotoRecord, ReviewStatus, ScanProgress, Settings } from "../services/types";
 import { applyTheme } from "../theme/theme";
 
@@ -195,3 +195,7 @@ class Store extends EventTarget {
 }
 
 export const store = new Store();
+
+// A change to photo `id` (a date, a confirm, a turn) is sent with the file the window shows under that number, so the app can
+// refuse it if the number belongs to another photo by then (see `setPhotoPathResolver` in api.ts).
+setPhotoPathResolver((id) => store.records[id]?.path ?? null);

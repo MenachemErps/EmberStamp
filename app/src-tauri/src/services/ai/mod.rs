@@ -9,6 +9,10 @@
 //! A request carries at most [`MAX_IMAGES`] images. If the provider rejects a request (400 / 413 /
 //! 422 - usually too many images or too large), it is split in half and retried, down to one
 //! photo with fewer crops, so a picky model still gets an answer (at the cost of more calls).
+//!
+//! Every request that is really made - a batch that does not fit in one request makes several, and a rejected one is
+//! sent again in pieces - can be counted against a limit ([`read_batch_limited`]): the scan's "AI call limit" is a limit on
+//! requests, not on batches.
 
 mod gemini;
 mod openrouter;
@@ -27,6 +31,10 @@ const STRIP_WIDTH: u32 = 1000;
 const MAX_STAMP_PANELS: usize = 2;
 /// Most images in one request (many vision models refuse more).
 pub const MAX_IMAGES: usize = 16;
+
+/// What a reading's `error` is when the caller's allowance of requests (see [`read_batch_limited`]) ran out before the
+/// photo could be asked. The caller puts its own wording in its place.
+pub const CALL_LIMIT: &str = "the AI call limit was reached";
 
 /// One piece of a request: some text or a JPEG (base64).
 pub enum Part {
@@ -242,7 +250,13 @@ fn is_rejection(e: &str) -> bool {
     ["400 Bad Request", "413 Payload Too Large", "422 Unprocessable Entity"].iter().any(|c| e.contains(c))
 }
 
-fn send(photos: &[BatchPhoto], ai: &AiSettings, opts: &EngineOptions) -> Result<Vec<AiReading>, String> {
+/// One request. `allow` is asked first, and only when it says yes is anything sent: it is how a caller counts (and
+/// limits) the requests that are really made. Not allowed gives [`CALL_LIMIT`], which is not a rejection, so nothing
+/// is split and retried.
+fn send(photos: &[BatchPhoto], ai: &AiSettings, opts: &EngineOptions, allow: &dyn Fn() -> bool) -> Result<Vec<AiReading>, String> {
+    if !allow() {
+        return Err(CALL_LIMIT.to_string());
+    }
     let mut parts = vec![Part::Text(prompt(photos.len()))];
     for (i, p) in photos.iter().enumerate() {
         for (k, j) in p.jpegs.iter().take(MAX_IMAGES).enumerate() {
@@ -256,20 +270,20 @@ fn send(photos: &[BatchPhoto], ai: &AiSettings, opts: &EngineOptions) -> Result<
 }
 
 /// Send, and on a rejection split: several photos in halves, one photo down to fewer crops
-/// (the stamp close-ups come first, so they are kept).
-fn read_chunk(photos: &[BatchPhoto], ai: &AiSettings, opts: &EngineOptions) -> Vec<AiReading> {
-    match send(photos, ai, opts) {
+/// (the stamp close-ups come first, so they are kept). Every request asks `allow` first.
+fn read_chunk(photos: &[BatchPhoto], ai: &AiSettings, opts: &EngineOptions, allow: &dyn Fn() -> bool) -> Vec<AiReading> {
+    match send(photos, ai, opts, allow) {
         Ok(r) => r,
         Err(e) if is_rejection(&e) && photos.len() > 1 => {
             let mid = photos.len() / 2;
-            let mut a = read_chunk(&photos[..mid], ai, opts);
-            a.extend(read_chunk(&photos[mid..], ai, opts));
+            let mut a = read_chunk(&photos[..mid], ai, opts, allow);
+            a.extend(read_chunk(&photos[mid..], ai, opts, allow));
             a
         }
         Err(e) if is_rejection(&e) && photos.len() == 1 && photos[0].jpegs.len().min(MAX_IMAGES) > 1 => {
             let keep = (photos[0].jpegs.len().min(MAX_IMAGES) / 2).max(1);
             let smaller = BatchPhoto { windows: photos[0].windows, jpegs: &photos[0].jpegs[..keep] };
-            read_chunk(std::slice::from_ref(&smaller), ai, opts)
+            read_chunk(std::slice::from_ref(&smaller), ai, opts, allow)
         }
         Err(e) => {
             let e = if is_rejection(&e) {
@@ -284,8 +298,15 @@ fn read_chunk(photos: &[BatchPhoto], ai: &AiSettings, opts: &EngineOptions) -> V
 
 /// Read the stamps of several photos. Blocking. Photos are grouped so no request carries more
 /// than [`MAX_IMAGES`] images. Always returns one reading per photo, in order (with `error` set
-/// when it failed).
+/// when it failed). No limit on requests; see [`read_batch_limited`].
 pub fn read_batch(photos: &[BatchPhoto], ai: &AiSettings, opts: &EngineOptions) -> Vec<AiReading> {
+    read_batch_limited(photos, ai, opts, &|| true)
+}
+
+/// [`read_batch`] where every request that is really made first asks `allow` (which counts it, and says no once a limit
+/// is used up). A photo whose request was not allowed gets [`CALL_LIMIT`] as its error. A batch makes one request per
+/// [`MAX_IMAGES`] images, and one more for each piece when the provider rejects a request and it is sent again smaller.
+pub fn read_batch_limited(photos: &[BatchPhoto], ai: &AiSettings, opts: &EngineOptions, allow: &dyn Fn() -> bool) -> Vec<AiReading> {
     let model = ai.model();
     let provider = provider_name(ai);
     let mut out = Vec::with_capacity(photos.len());
@@ -301,7 +322,7 @@ pub fn read_batch(photos: &[BatchPhoto], ai: &AiSettings, opts: &EngineOptions) 
             images += n;
             end += 1;
         }
-        out.extend(read_chunk(&photos[start..end], ai, opts));
+        out.extend(read_chunk(&photos[start..end], ai, opts, allow));
         start = end;
     }
     for r in out.iter_mut() {
@@ -391,6 +412,29 @@ mod tests {
         assert!(is_rejection("OpenRouter said 400 Bad Request: too many images"));
         assert!(!is_rejection("OpenRouter said 401 Unauthorized: bad key"));
         assert!(!is_rejection("could not reach OpenRouter: timeout"));
+        // running out of the allowance is not a rejection: nothing is split and sent again
+        assert!(!is_rejection(CALL_LIMIT));
+    }
+
+    /// A batch whose photos do not fit in one request makes several, and each asks the allowance first: with an allowance
+    /// that says no, nothing is sent (this test never reaches the network) and every photo says why.
+    #[test]
+    fn every_request_asks_the_allowance_and_a_refused_one_is_not_sent() {
+        use std::cell::Cell;
+        let w = wins();
+        // 16 crops is the most one request carries, so three such photos cannot share a request: three requests
+        let jpegs: Vec<String> = (0..MAX_IMAGES).map(|_| "x".to_string()).collect();
+        let photos: Vec<BatchPhoto> = (0..3).map(|_| BatchPhoto { windows: &w, jpegs: &jpegs }).collect();
+        let asked = Cell::new(0u32);
+        let allow = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let ai = crate::services::settings_store::Settings::default().ai;
+        let out = read_batch_limited(&photos, &ai, &EngineOptions::default(), &allow);
+        assert_eq!(asked.get(), 3, "one ask for each request the batch needs");
+        assert_eq!(out.len(), 3, "one answer for every photo");
+        assert!(out.iter().all(|r| r.error.as_deref() == Some(CALL_LIMIT)), "{:?}", out.iter().map(|r| r.error.clone()).collect::<Vec<_>>());
     }
 
     #[test]
