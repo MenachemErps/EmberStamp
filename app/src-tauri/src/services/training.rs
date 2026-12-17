@@ -968,7 +968,7 @@ mod tests {
 
     #[test]
     fn a_stamp_the_finder_found_is_not_called_marked_even_though_its_corner_is_custom() {
-        // the engine gives the finder's boxes the same corner as a box you draw
+        // the engine gives the finder's boxes the same corner as a box you drew
         let r = reading("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom");
         assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false, false), Some(("7 15 '98".into(), "read")));
         assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false, true), Some(("7 15 '98".into(), "marked")));
