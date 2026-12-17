@@ -453,6 +453,8 @@ fn valid_date(d: &str) -> bool {
 }
 
 /// Tell the window a decision was just made, so it can offer "Undo" for it (see `services/undo.rs`). Best effort.
+/// Only call this for a decision that was REMEMBERED (`undo::record` said so): Undo takes back the most recent remembered
+/// decision, so announcing one that was not remembered would offer to undo some other photo's.
 fn announce(app: &AppHandle, text: String) {
     let _ = app.emit("decision-made", &DecisionNotice { text, remaining: undo::remaining() });
 }
@@ -528,7 +530,10 @@ fn set_date_now(app: &AppHandle, id: usize, date: Option<String>) -> Result<Phot
 /// Confirm one photo's date as it stands. Used by [`confirm`] and by [`confirm_agreeing`]. With `expected_path`, it
 /// only confirms if photo number `id` is still that file (a list of photos made earlier may be out of date). `group`
 /// ties the decision to the action that made it, for Undo (one "confirm all that agree" is one group).
-fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>, group: u64) -> Result<PhotoRecord, String> {
+///
+/// Returns the photo and whether the decision was REMEMBERED for Undo: confirming a photo that was already confirmed as
+/// it stands changes nothing, so nothing is remembered (and nothing may be announced).
+fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>, group: u64) -> Result<(PhotoRecord, bool), String> {
     let state = app.state::<AppState>();
     let rec = state.record(id)?;
     if let Some(p) = expected_path {
@@ -545,21 +550,24 @@ fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>, group: u
         r.status = ReviewStatus::Confirmed;
         r.suggested = None;
     })?;
-    if let Some(b) = before {
-        undo::record(group, b, &confirmed);
-    }
+    let remembered = match before {
+        Some(b) => undo::record(group, b, &confirmed),
+        None => false,
+    };
     marks::record_date(&state.config_dir, &confirmed);
     training::on_date_set(app, &confirmed);
     logger::note(1, || format!("date on photo #{id} confirmed as {} (source {:?})", confirmed.date.as_deref().unwrap_or("none"), confirmed.source));
-    Ok(confirmed)
+    Ok((confirmed, remembered))
 }
 
 /// Accept the date as shown (off the window's own thread, like [`set_date`]).
 #[tauri::command]
 pub async fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
     blocking(move || {
-        let done = confirm_one(&app, id, None, undo::new_group())?;
-        announce(&app, format!("Confirmed {}: {}", done.name, done.date.as_deref().unwrap_or("")));
+        let (done, remembered) = confirm_one(&app, id, None, undo::new_group())?;
+        if remembered {
+            announce(&app, format!("Confirmed {}: {}", done.name, done.date.as_deref().unwrap_or("")));
+        }
         consensus::refresh(&app);
         app.state::<AppState>().record(id)
     })
@@ -587,13 +595,17 @@ pub async fn confirm_agreeing(app: AppHandle) -> Result<usize, String> {
             .collect();
         let group = undo::new_group();
         let mut n = 0;
+        let mut remembered = 0;
         for (id, path) in picked {
-            if confirm_one(&app, id, Some(path.as_str()), group).is_ok() {
+            if let Ok((_, kept)) = confirm_one(&app, id, Some(path.as_str()), group) {
                 n += 1;
+                if kept {
+                    remembered += 1;
+                }
             }
         }
-        if n > 0 {
-            announce(&app, format!("Confirmed {n} photo{} whose date neighbouring photos back up", if n == 1 { "" } else { "s" }));
+        if remembered > 0 {
+            announce(&app, format!("Confirmed {remembered} photo{} whose date neighbouring photos back up", if remembered == 1 { "" } else { "s" }));
         }
         consensus::refresh(&app);
         Ok(n)
