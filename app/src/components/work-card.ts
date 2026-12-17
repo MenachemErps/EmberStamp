@@ -148,7 +148,8 @@ export class WorkCard extends LitElement {
           <div class="body-medium muted">
             Copies your settings, the readers and finders you taught, your remembered review work and the pictures of your confirmed
             stamps into a new folder inside one you choose. Nothing is changed or removed, and the log and the finder's training set
-            are left out. To go back to a backup, close RetroDate and copy the files from the backup folder into RetroDate's data
+            are left out. A teaching folder you chose yourself, outside RetroDate's own folder, is not part of it - copy that one
+            yourself. To go back to a backup, close RetroDate and copy the files from the backup folder into RetroDate's data
             folder (your settings folder, named io.github.menachemerps.retrodate).
           </div>
         </div>
