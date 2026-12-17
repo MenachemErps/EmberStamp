@@ -307,7 +307,7 @@ fn save_one(folder: &Path, rec: &PhotoRecord, img: &RgbImage, engine: &EngineOpt
     let (text, how) = label(date, best, engine, print_long, rec.enhanced.is_some(), drawn)
         .ok_or_else(|| format!("{date} is not a date"))?;
     let crop = cut(img, best.stamp, best.rotation);
-    if crop.width() < 8 || crop.height() < 8 {
+    if crop.width() < MIN_CROP_H || crop.height() < MIN_CROP_H {
         return Err("the stamp box is too small to save".into());
     }
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
@@ -342,13 +342,54 @@ fn remove_one(folder: &Path, rec: &PhotoRecord) -> Result<(), String> {
     Ok(())
 }
 
-/// The stamp row with a small margin, turned upright - the same kind of cut the reader is given.
+/// A stamp row shorter than this (in pixels) is too small to read, so it is left exactly as the app has it: its picture
+/// is then under `MIN_CROP_H` high, and is refused.
+const MIN_ROW: u32 = 5;
+/// The least height (and width), in pixels, of a training picture that is saved. `save_one` refuses anything smaller,
+/// and the trainer refuses it again when it opens the picture.
+const MIN_CROP_H: u32 = 8;
+
+/// How far, in pixels, the picture of a stamp row reaches beyond the row: `along` the text at each end, and `across` it
+/// above and below. `digit` is the row's height with the stamp upright.
+///
+/// This is the picture the app itself gives the trained reader for a row (`net_region` in `ember-core/src/engine.rs`:
+/// 1.5 digit heights at each end and 0.3 above and below, the digit height being taken as at least 4), so the reader is
+/// taught from the same kind of picture it will be asked to read. It also gives a small row a little room: the app's
+/// picture of a row of 6 is 8 pixels high.
+///
+/// One difference, for a row of exactly 5: the app's picture would be 7 high, which is under `MIN_CROP_H` and would
+/// be refused (it was saved, at 9, before), so it gets 2 above and below instead of 1. A row under `MIN_ROW` is left as
+/// the app has it, and so is still refused. The reader scales every picture to 32 high, so none of this adds detail:
+/// it only decides how much of the surroundings the reader sees along with the digits.
+fn reach(digit: u32) -> (u32, u32) {
+    let h = digit.max(4) as f32;
+    let along = (1.5 * h) as u32;
+    let mut across = (0.3 * h) as u32;
+    if digit >= MIN_ROW && digit + 2 * across < MIN_CROP_H {
+        across = (MIN_CROP_H - digit + 1) / 2;
+    }
+    (along, across)
+}
+
+/// Where on the scan the training picture of this stamp row is cut from (before it is turned upright): the row's box
+/// reaching out by [`reach`] on every side, kept on the scan. `rotation` is the turn that makes the stamp upright: for a
+/// quarter turn the text runs down the scan, so the row's height is the box's width and the long reach is up and down.
+/// (The app's own picture is cut from the strip it searched, so at the edge of that strip it is shorter than this one is
+/// at the edge of the scan.)
+fn cut_rect(stamp: Rect, rotation: u16, width: u32, height: u32) -> Rect {
+    let sideways = rotation % 180 == 90;
+    let digit = if sideways { stamp.w } else { stamp.h };
+    let (along, across) = reach(digit);
+    let (px, py) = if sideways { (across, along) } else { (along, across) };
+    let (x0, y0) = (stamp.x.saturating_sub(px), stamp.y.saturating_sub(py));
+    let x1 = stamp.x.saturating_add(stamp.w).saturating_add(px);
+    let y1 = stamp.y.saturating_add(stamp.h).saturating_add(py);
+    Rect::new(x0, y0, x1 - x0, y1 - y0).clamp_to(width, height)
+}
+
+/// The stamp row with the surroundings the app gives the reader (see [`reach`]), turned upright.
 fn cut(img: &RgbImage, stamp: Rect, rotation: u16) -> RgbImage {
-    let digit = stamp.w.min(stamp.h).max(1);
-    let pad = ((digit as f32) * 0.35).round() as u32;
-    let rect = Rect::new(stamp.x.saturating_sub(pad), stamp.y.saturating_sub(pad), stamp.w + 2 * pad, stamp.h + 2 * pad)
-        .clamp_to(img.width(), img.height());
-    upright_crop(img, rect, rotation)
+    upright_crop(img, cut_rect(stamp, rotation, img.width(), img.height()), rotation)
 }
 
 /// `<scan name>_<8 hex>.png`: the same photo always gets the same name (so confirming it again replaces
@@ -861,6 +902,68 @@ mod tests {
         assert!(upsert_row(&dir, "crops/a.png", None).unwrap());
         assert_eq!(parse_csv(&std::fs::read_to_string(dir.join(CSV)).unwrap()).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The picture of a stamp row reaches out the way the app's own picture for the reader does: 1.5 digit heights at each
+    /// end and 0.3 above and below (the digit height being at least 4), so the reader is taught from the kind of picture it
+    /// reads. The one difference is a row of exactly 5, whose picture is kept at 9 high instead of falling to 7.
+    #[test]
+    fn a_training_picture_reaches_out_the_way_the_apps_own_picture_for_the_reader_does() {
+        // a few rows worked out by hand: (reach along the text, reach across it)
+        assert_eq!(reach(8), (12, 2));
+        assert_eq!(reach(12), (18, 3));
+        assert_eq!(reach(40), (60, 12));
+        assert_eq!(reach(6), (9, 1));
+        // the app never takes a row as shorter than 4
+        assert_eq!(reach(4), (6, 1));
+        assert_eq!(reach(1), (6, 1));
+        assert_eq!(reach(0), (6, 1));
+        // a row of 5 would give a picture 7 high, under the 8 that is saved: it gets 2 above and below (9 high)
+        assert_eq!(reach(5), (7, 2));
+        for d in 1u32..=2000 {
+            let h = d.max(4);
+            let (along, across) = reach(d);
+            assert_eq!(along, 3 * h / 2, "row {d}: 1.5 heights at each end");
+            if d != 5 {
+                assert_eq!(across, 3 * h / 10, "row {d}: 0.3 of a height above and below");
+            }
+            // a row of MIN_ROW or more makes a picture that is saved; a row under it still does not
+            assert_eq!(d + 2 * across >= MIN_CROP_H, d >= MIN_ROW, "row {d}");
+        }
+    }
+
+    #[test]
+    fn the_cut_reaches_out_on_every_side_with_the_long_reach_along_the_text_and_stays_on_the_scan() {
+        // a flat row, 8 high, in the middle of a scan: 12 at each end, 2 above and below
+        assert_eq!(cut_rect(Rect::new(500, 500, 150, 8), 0, 2000, 1500), Rect::new(488, 498, 174, 12));
+        // upside down is the same box
+        assert_eq!(cut_rect(Rect::new(500, 500, 150, 8), 180, 2000, 1500), Rect::new(488, 498, 174, 12));
+        // the same row turned a quarter either way: its height is the box's width, and the long reach is up and down
+        assert_eq!(cut_rect(Rect::new(500, 500, 8, 150), 90, 2000, 1500), Rect::new(498, 488, 12, 174));
+        assert_eq!(cut_rect(Rect::new(500, 500, 8, 150), 270, 2000, 1500), Rect::new(498, 488, 12, 174));
+        // a big row: 60 at each end and 12 above and below
+        assert_eq!(cut_rect(Rect::new(1000, 1000, 400, 40), 0, 2000, 1500), Rect::new(940, 988, 520, 64));
+        // at the top-left corner it reaches only as far as the scan does on that side, and as far as ever on the other
+        assert_eq!(cut_rect(Rect::new(3, 2, 150, 12), 0, 200, 100), Rect::new(0, 0, 171, 17));
+        // at the bottom-right corner it is kept on the scan
+        assert_eq!(cut_rect(Rect::new(190, 90, 8, 8), 0, 200, 100), Rect::new(178, 88, 22, 12));
+    }
+
+    #[test]
+    fn a_stamp_row_is_cut_to_the_size_of_the_apps_own_picture_and_comes_out_upright() {
+        let img = RgbImage::from_pixel(400, 300, image::Rgb([90, 60, 30]));
+        // flat: 8 high with 12 at each end and 2 above and below makes a picture 84 x 12
+        assert_eq!(cut(&img, Rect::new(100, 100, 60, 8), 0).dimensions(), (84, 12));
+        // turned a quarter to read it upright: the picture comes out the same size, the right way up
+        assert_eq!(cut(&img, Rect::new(100, 100, 8, 60), 90).dimensions(), (84, 12));
+        assert_eq!(cut(&img, Rect::new(100, 100, 8, 60), 270).dimensions(), (84, 12));
+        // a big row
+        assert_eq!(cut(&img, Rect::new(100, 100, 200, 40), 0).dimensions(), (320, 64));
+        // a row of 5 is saved (9 high); a row of 4 is still too small to be (6 high, under the 8 that is refused)
+        assert_eq!(cut(&img, Rect::new(100, 100, 60, 5), 0).dimensions(), (74, 9));
+        let tiny = cut(&img, Rect::new(100, 100, 60, 4), 0);
+        assert_eq!(tiny.dimensions(), (72, 6));
+        assert!(tiny.height() < MIN_CROP_H);
     }
 
     #[test]
