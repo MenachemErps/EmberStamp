@@ -1,7 +1,7 @@
 use super::blocking;
 use crate::services::ai::{self, orient};
 use crate::services::settings_store::Settings;
-use crate::services::{consensus, decide, logger, marks, preview, training};
+use crate::services::{consensus, decide, logger, marks, preview, training, undo};
 use crate::state::{AppState, DateSource, PhotoRecord, ReviewStatus, RotationSource};
 use ember_core::{layout, read_marked_ex, upright_crop, view_enhance, Corner, Rect, SearchWindow, Status};
 use rayon::prelude::*;
@@ -435,6 +435,21 @@ fn valid_date(d: &str) -> bool {
     chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()
 }
 
+/// Tell the window a decision was just made, so it can offer "Undo" for it (see `services/undo.rs`). Best effort.
+fn announce(app: &AppHandle, text: String) {
+    let _ = app.emit("decision-made", &DecisionNotice { text, remaining: undo::remaining() });
+}
+
+/// What the window is told after a decision that can be undone.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionNotice {
+    /// For example "Confirmed IMG_0042.jpg: 1998-07-15".
+    pub text: String,
+    /// How many decisions can be undone now.
+    pub remaining: usize,
+}
+
 /// Type a date (or clear it to leave the photo undated). Saving the training crop, the marks file and the
 /// neighbours' notes take a moment, so it runs off the window's own thread.
 #[tauri::command]
@@ -450,7 +465,10 @@ fn set_date_now(app: &AppHandle, id: usize, date: Option<String>) -> Result<Phot
             return Err(format!("{d} is not a date (use YYYY-MM-DD)"));
         }
     }
+    // How the photo stands now, so Undo can put it back.
+    let mut before: Option<undo::Snapshot> = None;
     let rec = state.update_record(id, |r| {
+        before = Some(undo::snapshot(r));
         match date {
             Some(d) => {
                 if r.date.as_deref() != Some(d.as_str()) {
@@ -474,14 +492,26 @@ fn set_date_now(app: &AppHandle, id: usize, date: Option<String>) -> Result<Phot
     logger::note(1, || {
         format!("date on photo #{id} set to {} (status {:?}, source {:?})", rec.date.as_deref().unwrap_or("none"), rec.status, rec.source)
     });
+    if let Some(b) = before {
+        if undo::record(undo::new_group(), b, &rec) {
+            announce(
+                app,
+                match rec.date.as_deref() {
+                    Some(d) => format!("Confirmed {}: {d}", rec.name),
+                    None => format!("{}: left without a date", rec.name),
+                },
+            );
+        }
+    }
     // Its neighbours' support and suggestions depend on this date now.
     consensus::refresh(app);
     state.record(id)
 }
 
 /// Confirm one photo's date as it stands. Used by [`confirm`] and by [`confirm_agreeing`]. With `expected_path`, it
-/// only confirms if photo number `id` is still that file (a list of photos made earlier may be out of date).
-fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>) -> Result<PhotoRecord, String> {
+/// only confirms if photo number `id` is still that file (a list of photos made earlier may be out of date). `group`
+/// ties the decision to the action that made it, for Undo (one "confirm all that agree" is one group).
+fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>, group: u64) -> Result<PhotoRecord, String> {
     let state = app.state::<AppState>();
     let rec = state.record(id)?;
     if let Some(p) = expected_path {
@@ -492,10 +522,15 @@ fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>) -> Resul
     if rec.date.is_none() {
         return Err("there is no date to confirm - type one first".into());
     }
+    let mut before: Option<undo::Snapshot> = None;
     let confirmed = state.update_record_if(id, &rec.path, |r| {
+        before = Some(undo::snapshot(r));
         r.status = ReviewStatus::Confirmed;
         r.suggested = None;
     })?;
+    if let Some(b) = before {
+        undo::record(group, b, &confirmed);
+    }
     marks::record_date(&state.config_dir, &confirmed);
     training::on_date_set(app, &confirmed);
     logger::note(1, || format!("date on photo #{id} confirmed as {} (source {:?})", confirmed.date.as_deref().unwrap_or("none"), confirmed.source));
@@ -506,7 +541,8 @@ fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>) -> Resul
 #[tauri::command]
 pub async fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
     blocking(move || {
-        confirm_one(&app, id, None)?;
+        let done = confirm_one(&app, id, None, undo::new_group())?;
+        announce(&app, format!("Confirmed {}: {}", done.name, done.date.as_deref().unwrap_or("")));
         consensus::refresh(&app);
         app.state::<AppState>().record(id)
     })
@@ -515,7 +551,7 @@ pub async fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
 
 /// Confirm every photo whose date neighbouring photos back up (see `consensus::eligible_to_confirm`):
 /// two or more neighbours say the same date, and the photo's own stamp reading was fairly sure. Returns how
-/// many were confirmed. Only ever on your say-so: nothing calls this by itself.
+/// many were confirmed. Only ever on your say-so: nothing calls this by itself. All of them are one decision for Undo.
 #[tauri::command]
 pub async fn confirm_agreeing(app: AppHandle) -> Result<usize, String> {
     blocking(move || {
@@ -532,16 +568,86 @@ pub async fn confirm_agreeing(app: AppHandle) -> Result<usize, String> {
             .filter(|r| consensus::eligible_to_confirm(r))
             .map(|r| (r.id, r.path.clone()))
             .collect();
+        let group = undo::new_group();
         let mut n = 0;
         for (id, path) in picked {
-            if confirm_one(&app, id, Some(path.as_str())).is_ok() {
+            if confirm_one(&app, id, Some(path.as_str()), group).is_ok() {
                 n += 1;
             }
+        }
+        if n > 0 {
+            announce(&app, format!("Confirmed {n} photo{} whose date neighbouring photos back up", if n == 1 { "" } else { "s" }));
         }
         consensus::refresh(&app);
         Ok(n)
     })
     .await
+}
+
+/// What an undo did, for the window.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoDone {
+    /// The photos as they are now (the one decision, or all of a "confirm all that agree").
+    pub records: Vec<PhotoRecord>,
+    /// A sentence saying what is back the way it was.
+    pub message: String,
+    /// How many decisions can still be undone.
+    pub remaining: usize,
+}
+
+/// Take back the most recent decision: a confirm, a typed date, "no date", or one "confirm all that agree". The photo goes
+/// back to how it was before (see `services/undo.rs`). It never overwrites what you did to the photo after that.
+#[tauri::command]
+pub async fn undo_decision(app: AppHandle) -> Result<UndoDone, String> {
+    blocking(move || undo_now(&app)).await
+}
+
+fn undo_now(app: &AppHandle) -> Result<UndoDone, String> {
+    let state = app.state::<AppState>();
+    let group = undo::take_group();
+    if group.is_empty() {
+        return Err("There is nothing to undo.".to_string());
+    }
+    let mut restored: Vec<PhotoRecord> = Vec::new();
+    for e in &group {
+        let mut applied = false;
+        // Only while photo number `id` is still that file; and only if it is still as the decision left it.
+        let put_back = state.update_record_if(e.id, &e.path, |r| {
+            applied = undo::restore(r, e);
+        });
+        let Ok(rec) = put_back else { continue };
+        if !applied {
+            continue;
+        }
+        // The photo is no longer (or is again) what it was: the stamp picture kept for teaching follows, exactly as it does
+        // when a new reading takes a photo out of "confirmed". The marks file is only ever added to, so a date that is
+        // confirmed again is recorded again and the latest line wins.
+        training::on_date_set(app, &rec);
+        if rec.status == ReviewStatus::Confirmed {
+            marks::record_date(&state.config_dir, &rec);
+        }
+        logger::note(1, || {
+            format!("undo on photo #{}: back to {}", rec.id, undo::what_it_is(rec.status, rec.date.as_deref()))
+        });
+        restored.push(rec);
+    }
+    if restored.is_empty() {
+        return Err("That cannot be undone any more: the photo was changed again since, or the folder was read again.".to_string());
+    }
+    consensus::refresh(app);
+    let records: Vec<PhotoRecord> = restored.iter().filter_map(|r| state.record(r.id).ok()).collect();
+    let skipped = group.len() - restored.len();
+    let mut message = if restored.len() == 1 {
+        let r = &restored[0];
+        format!("Undone: {} is back to {}.", r.name, undo::what_it_is(r.status, r.date.as_deref()))
+    } else {
+        format!("Undone: {} photos are back to how they were.", restored.len())
+    };
+    if skipped > 0 {
+        message.push_str(&format!(" ({skipped} could not be put back because {} changed since.)", if skipped == 1 { "it" } else { "they" }));
+    }
+    Ok(UndoDone { records, message, remaining: undo::remaining() })
 }
 
 /// Read the photos the reader was unsure of again, with their confident neighbours' dates as hints

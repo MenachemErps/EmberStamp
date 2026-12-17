@@ -74,6 +74,7 @@ fn main() {
             commands::review::set_date,
             commands::review::confirm,
             commands::review::confirm_agreeing,
+            commands::review::undo_decision,
             commands::review::reread_with_neighbors,
             commands::review::set_rotation,
             commands::review::auto_rotate,

@@ -5,6 +5,7 @@ import "./components/status-chip";
 import "./components/photo-stage";
 import "./components/stamp-panel";
 import "./components/toast-host";
+import "./components/undo-bar";
 import "./components/work-offer";
 import "./pages/scan-page";
 import "./pages/review-page";
@@ -47,7 +48,7 @@ export class RetroApp extends LitElement {
       default:
         page = html`<scan-page></scan-page>`;
     }
-    return html`<nav-rail></nav-rail><main>${page}</main><toast-host></toast-host><work-offer></work-offer>`;
+    return html`<nav-rail></nav-rail><main>${page}</main><toast-host></toast-host><undo-bar></undo-bar><work-offer></work-offer>`;
   }
 }
 customElements.define("retro-app", RetroApp);
