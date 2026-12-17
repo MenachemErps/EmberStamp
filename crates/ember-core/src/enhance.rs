@@ -777,7 +777,11 @@ fn post(p: Post, m: Vec<f32>, w: usize, h: usize) -> Vec<f32> {
         Post::Darker => m.iter().map(|v| v * v).collect(),
         Post::Merge => {
             let blurred = box_blur(&m, w, h, 1);
-            stretch(&blurred).unwrap_or(m)
+            // `stretch` works on the 0-255 scale (it gives up on anything flatter than MIN_SPREAD levels), so a 0..1 map has to be
+            // scaled up first. Without that it always gave up and the unblurred map was kept: "merged dots" was the same
+            // picture as "plain".
+            let scaled: Vec<f32> = blurred.iter().map(|v| v * 255.0).collect();
+            stretch(&scaled).unwrap_or(m)
         }
         Post::Mask => {
             let t = otsu(&m);
@@ -1385,6 +1389,18 @@ mod tests {
         let ones = |x: &Vec<f32>| x.iter().filter(|v| **v == 1.0).count();
         assert!(ones(&thin) > 0, "the mask is empty");
         assert!(ones(&thick) >= ones(&thin));
+    }
+
+    /// "Dots smeared together" used to do nothing: the blurred 0..1 map was handed to `stretch`, which works on a 0-255 scale and
+    /// gave up, so the unblurred map came back unchanged and the recipe was a copy of "plain".
+    #[test]
+    fn merging_dots_really_blurs_them() {
+        let s = scene([235.0, 120.0, 70.0], 3);
+        let m = source_map(Source::WarmHue, &s.img).expect("warm hue map");
+        let merged = post(Post::Merge, m.clone(), W, H);
+        let changed = merged.iter().zip(m.iter()).filter(|(a, b)| (**a - **b).abs() > 1e-3).count();
+        assert!(changed > 100, "the blur was thrown away: only {changed} pixels differ");
+        assert!(merged.iter().all(|v| (0.0..=1.0).contains(v)));
     }
 
     #[test]
