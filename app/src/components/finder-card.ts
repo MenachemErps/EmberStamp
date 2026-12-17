@@ -27,7 +27,11 @@ function when(secs: number): string {
   return new Date(secs * 1000).toLocaleString();
 }
 
-/** "Keep teaching to the end": remembered while the program is open (the Settings page is built again on every visit). */
+/**
+ * "Keep teaching to the end" as it was last set: what the NEXT run will do. It is remembered while the program is open (the
+ * Settings page is built again on every visit). What the run that is going now does is not kept here: every progress update
+ * carries it (`noEarlyStop`), so it is right after a reload.
+ */
 let keepGoing = false;
 
 /**
@@ -59,7 +63,7 @@ export class FinderCard extends LitElement {
   declare stopping: boolean;
   /** Start the next run again from the built-in finder even though one of yours is in use. */
   declare fromOriginal: boolean;
-  /** Go on to the last round instead of stopping when the score on the tuning photos stops improving. */
+  /** Go on to the last round instead of stopping when the score on the tuning photos stops improving (for the next run). */
   declare finish: boolean;
 
   private unlisten: Array<() => void> = [];
@@ -152,15 +156,16 @@ export class FinderCard extends LitElement {
     this.note = null;
     this.sure = null;
     this.busy = "Starting";
+    const choice = this.finish;
     try {
-      await finderApi.start(this.fromOriginal, this.finish);
+      await finderApi.start(this.fromOriginal, choice);
       // the run may already be over (a quick failure), in which case the result is here and must not be undone
       if (this.result === null) {
         if (this.status) this.status = { ...this.status, running: true };
         if (this.progress === null) {
           this.progress = {
             stage: "check", step: 0, steps: 0, map50: 0, best: 0, etaSec: 0, message: "Checking Python and its libraries",
-            baseMap50: null, heldN: 0, history: [],
+            baseMap50: null, heldN: 0, history: [], noEarlyStop: choice,
           };
         }
       }
@@ -422,7 +427,7 @@ export class FinderCard extends LitElement {
       </div>
       <div class="body-medium">${this.stopping ? "Stopping\u2026 nothing will be changed." : p?.message || "Working\u2026"}</div>
       ${p && stage === "train"
-        ? html`<div class="body-medium muted">${p.etaSec > 0 ? `${wait(p.etaSec)} left at most - ` : ""}${this.finish ? "it will not stop early." : "it stops sooner if it stops getting better."}</div>
+        ? html`<div class="body-medium muted">${p.etaSec > 0 ? `${wait(p.etaSec)} left at most - ` : ""}${p.noEarlyStop ? "it will not stop early." : "it stops sooner if it stops getting better."}</div>
             ${p.history.length > 0
               ? html`<div class="body-medium">${p.baseMap50 !== null ? `Scores ${pct(p.baseMap50)} on the ${p.heldN} tuning photos to begin with; ` : "Scores "}${pct(p.map50)} now, ${pct(p.best)} at best so far.</div>
                 ${this.chart(p)}

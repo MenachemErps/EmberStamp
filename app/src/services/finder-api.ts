@@ -70,6 +70,8 @@ export interface FinderProgress {
   heldN: number;
   /** [round, score on the tuning photos after it, between 0 and 1], for the chart. */
   history: Array<[number, number]>;
+  /** This run was started to go on to its last round even when the score stops improving: the choice it was STARTED with, sent with every update. */
+  noEarlyStop: boolean;
 }
 
 export interface FinderFinished {

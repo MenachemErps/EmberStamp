@@ -23,15 +23,12 @@ function when(secs: number): string {
   return new Date(secs * 1000).toLocaleString();
 }
 
-/** "Keep teaching to the end": remembered while the program is open (the Settings page is built again on every visit). */
-let keepGoing = false;
-
 /**
- * Whether the run that is going now was started to go on to its last step: the choice it was STARTED with, which is not
- * always the switch (the small offer in Review always starts a run that stops early). `null` = no run was started from
- * this window, so the switch is the best there is to go by. Shared by every card in the window, and cleared when a run ends.
+ * "Keep teaching to the end" as it was last set: what the NEXT run will do. It is remembered while the program is open (the
+ * Settings page is built again on every visit). What the run that is going now does is not kept here: every progress update
+ * carries it (`noEarlyStop`), so it is right after a reload, and whichever card started the run.
  */
-let runFinish: boolean | null = null;
+let keepGoing = false;
 
 /**
  * Teach the reader (step 2 of Settings > Teaching): teach the part that reads the digits from the stamps you have
@@ -63,7 +60,7 @@ export class TeachCard extends LitElement {
   /** Which risky action is waiting for a second click ("anyway", or "del:<id>"). */
   declare sure: string | null;
   declare stopping: boolean;
-  /** Go on to the last step instead of stopping when the test stamps stop improving. */
+  /** Go on to the last step instead of stopping when the test stamps stop improving (for the next run). */
   declare finish: boolean;
 
   private unlisten: Array<() => void> = [];
@@ -118,7 +115,6 @@ export class TeachCard extends LitElement {
   }
 
   private async finished(f: TeachFinished) {
-    runFinish = null;
     this.result = f;
     this.progress = null;
     this.stopping = false;
@@ -134,11 +130,6 @@ export class TeachCard extends LitElement {
     keepGoing = on;
   }
 
-  /** Does the run that is going stop early? What it was started with if this window started it, else the switch. */
-  private goesToEnd(): boolean {
-    return runFinish ?? this.finish;
-  }
-
   /** `finish` is the choice for this run; left out, it is the switch in this card. */
   private async start(thorough: boolean, finish?: boolean) {
     if (this.busy) return;
@@ -148,9 +139,6 @@ export class TeachCard extends LitElement {
     this.dismissed = false;
     this.busy = "Starting";
     const choice = finish ?? this.finish;
-    // set before asking, so a run that ends at once clears it (it is put back if the run could not start)
-    const before = runFinish;
-    runFinish = choice;
     try {
       await api.teachStart(thorough, choice);
       // the run may already be over (a quick failure), in which case the result is here and must not be undone
@@ -159,12 +147,11 @@ export class TeachCard extends LitElement {
         if (this.progress === null) {
           this.progress = {
             stage: "prepare", step: 0, steps: 0, attempt: 0, attempts: 0, loss: 0, heldStart: 0, heldNow: 0,
-            heldBest: 0, heldN: 0, etaSec: 0, history: [], message: "Getting your stamps ready",
+            heldBest: 0, heldN: 0, etaSec: 0, history: [], message: "Getting your stamps ready", noEarlyStop: choice,
           };
         }
       }
     } catch (e) {
-      runFinish = before;
       this.note = { text: errorText(e), error: true };
     } finally {
       this.busy = null;
@@ -405,7 +392,7 @@ export class TeachCard extends LitElement {
       </div>
       <div class="body-medium">${this.stopping ? "Stopping\u2026 nothing will be changed." : p?.message ?? "Working\u2026"}</div>
       ${p && stage === "train"
-        ? html`<div class="body-medium muted">Step ${p.step} of up to ${p.steps} \u00b7 ${wait(p.etaSec)} left at most${this.goesToEnd() ? " - it will not stop early." : " - it stops sooner if it stops getting better."}</div>`
+        ? html`<div class="body-medium muted">Step ${p.step} of up to ${p.steps} \u00b7 ${wait(p.etaSec)} left at most${p.noEarlyStop ? " - it will not stop early." : " - it stops sooner if it stops getting better."}</div>`
         : nothing}
       ${p && p.heldN > 0 && stage !== "prepare"
         ? html`<div class="body-medium">Reads ${pct(p.heldStart)} of the ${p.heldN} test stamps right to begin with; ${pct(p.heldBest)} at best so far.</div>${this.chart(p)}`
