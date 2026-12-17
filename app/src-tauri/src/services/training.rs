@@ -342,13 +342,44 @@ fn remove_one(folder: &Path, rec: &PhotoRecord) -> Result<(), String> {
     Ok(())
 }
 
-/// The stamp row with a small margin, turned upright - the same kind of cut the reader is given.
+/// A stamp row shorter than this (in pixels) is not given a bigger margin: its picture would still be unreadable, and a
+/// crop under 8 pixels is refused (by `save_one`, and again when the trainer opens the picture), so it stays refused.
+const MIN_ROW: u32 = 5;
+/// How tall, in pixels, a stamp picture should be at least. The reader scales every picture to 32 pixels high, so a
+/// picture under half of that is blown up more than twice before it is read.
+const MIN_CROP_H: u32 = 16;
+
+/// The margin, in pixels, on each side of a stamp row `digit` pixels high: a third of the row's height, as it has always
+/// been. A row that is small but still legible (`MIN_ROW` or more) whose picture would then be under `MIN_CROP_H` high
+/// gets more, just enough to reach it - and never more than the row's own height on a side, so the picture stays mostly
+/// stamp. It is never less than the usual margin, and a row too small to read (under `MIN_ROW`) is left exactly as it was.
+///
+/// Extra margin does not add detail: the digits are the same pixels, they just take less of the 32 the reader sees.
+fn margin(digit: u32) -> u32 {
+    let usual = ((digit as f32) * 0.35).round() as u32;
+    if digit < MIN_ROW {
+        return usual;
+    }
+    let wanted = MIN_CROP_H.saturating_sub(digit).div_ceil(2);
+    usual.max(wanted.min(digit))
+}
+
+/// The stamp row's box with its margin on every side (not yet kept inside the scan). A box near the top or left edge
+/// cannot grow that way, so it keeps its full size and reaches further the other way.
+fn padded(stamp: Rect) -> Rect {
+    let pad = margin(stamp.w.min(stamp.h).max(1));
+    Rect::new(stamp.x.saturating_sub(pad), stamp.y.saturating_sub(pad), stamp.w + 2 * pad, stamp.h + 2 * pad)
+}
+
+/// Where on the scan the training picture of this stamp row is cut from (before it is turned upright).
+fn cut_rect(stamp: Rect, width: u32, height: u32) -> Rect {
+    padded(stamp).clamp_to(width, height)
+}
+
+/// The stamp row with its margin, turned upright. A row too small for the reader gets a bigger margin than usual
+/// (see `margin`); every other row is cut as it always was.
 fn cut(img: &RgbImage, stamp: Rect, rotation: u16) -> RgbImage {
-    let digit = stamp.w.min(stamp.h).max(1);
-    let pad = ((digit as f32) * 0.35).round() as u32;
-    let rect = Rect::new(stamp.x.saturating_sub(pad), stamp.y.saturating_sub(pad), stamp.w + 2 * pad, stamp.h + 2 * pad)
-        .clamp_to(img.width(), img.height());
-    upright_crop(img, rect, rotation)
+    upright_crop(img, cut_rect(stamp, img.width(), img.height()), rotation)
 }
 
 /// `<scan name>_<8 hex>.png`: the same photo always gets the same name (so confirming it again replaces
@@ -863,9 +894,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A row of 5 to 9 pixels - small but legible - gets a bigger margin, just enough to reach `MIN_CROP_H`; every other row
+    /// keeps the usual margin (a third of its height), and one too small to read is not made bigger.
+    #[test]
+    fn a_stamp_row_too_small_for_the_reader_gets_a_bigger_margin_and_every_other_row_keeps_the_usual_one() {
+        // 5 to 9 px high: a picture 15 to 17 px high (it was 9 to 15)
+        assert_eq!((5 + 2 * margin(5), 6 + 2 * margin(6), 7 + 2 * margin(7)), (15, 16, 17));
+        assert_eq!((8 + 2 * margin(8), 9 + 2 * margin(9)), (16, 17));
+        // a row of 10 or more already gives a picture of 16 or more: its margin is a third of its height, as always
+        for d in [10u32, 12, 20, 40, 100] {
+            assert_eq!(margin(d), ((d as f32) * 0.35).round() as u32, "row {d}");
+        }
+        for d in 1u32..=2000 {
+            let usual = ((d as f32) * 0.35).round() as u32;
+            let m = margin(d);
+            if d < MIN_ROW {
+                // too small to read: left exactly as it was, so it is still refused
+                assert_eq!(m, usual, "row {d}");
+                assert!(d + 2 * m < 8, "row {d} would now be saved");
+                continue;
+            }
+            assert!(m >= usual, "row {d}: the margin must never shrink");
+            assert!(m <= usual.max(d), "row {d}: at most one row's height on a side");
+            if d + 2 * usual >= MIN_CROP_H {
+                assert_eq!(m, usual, "row {d}: already tall enough, so unchanged");
+            } else {
+                assert!(d + 2 * m >= MIN_CROP_H || m == d, "row {d}: neither tall enough nor at the limit");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cut_is_the_row_with_its_margin_on_every_side_and_stays_on_the_scan() {
+        // a flat row, 8 high, in the middle of a scan: 4 on each side
+        assert_eq!(padded(Rect::new(500, 500, 150, 8)), Rect::new(496, 496, 158, 16));
+        // the same row turned a quarter: the margin is the same on every side
+        assert_eq!(padded(Rect::new(500, 500, 8, 150)), Rect::new(496, 496, 16, 158));
+        // a big row is cut as it always was: 14 on each side of a row 40 high
+        assert_eq!(padded(Rect::new(1000, 1000, 400, 40)), Rect::new(986, 986, 428, 68));
+        // against the top-left corner the box cannot grow that way: it keeps its size and reaches further the other way
+        let r = cut_rect(Rect::new(3, 2, 150, 12), 200, 100);
+        assert_eq!((r.x, r.y), (0, 0));
+        assert!(r.w >= 150 && r.h >= 12 && r.right() <= 200 && r.bottom() <= 100, "{r:?}");
+        // against the bottom-right corner it is kept on the scan
+        let r = cut_rect(Rect::new(190, 90, 8, 8), 200, 100);
+        assert!(r.w > 0 && r.h > 0 && r.right() <= 200 && r.bottom() <= 100, "{r:?}");
+    }
+
+    #[test]
+    fn a_small_row_is_cut_with_its_bigger_margin_and_comes_out_upright() {
+        let img = RgbImage::from_pixel(400, 300, image::Rgb([90, 60, 30]));
+        // flat: 8 high with 4 each side makes a picture 68 x 16
+        assert_eq!(cut(&img, Rect::new(100, 100, 60, 8), 0).dimensions(), (68, 16));
+        // turned a quarter to read it upright: the row's height is the box's width, and it ends up the picture's height
+        assert_eq!(cut(&img, Rect::new(100, 100, 8, 60), 90).dimensions(), (68, 16));
+        // a big row is cut as it always was
+        assert_eq!(cut(&img, Rect::new(100, 100, 200, 40), 0).dimensions(), (228, 68));
+        // a row too small to read is not made bigger: its picture is still under the 8 pixels that are refused
+        let tiny = cut(&img, Rect::new(100, 100, 60, 4), 0);
+        assert!(tiny.height() < 8, "{:?}", tiny.dimensions());
+    }
+
     #[test]
     fn a_stamp_the_finder_found_is_not_called_marked_even_though_its_corner_is_custom() {
-        // the engine gives the finder's boxes the same corner as a box you drew
+        // the engine gives the finder's boxes the same corner as a box you draw
         let r = reading("7 15 '98", Some("1998-07-15"), Some("MDY"), "custom");
         assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false, false), Some(("7 15 '98".into(), "read")));
         assert_eq!(label("1998-07-15", &r, &engine(), 0.0, false, true), Some(("7 15 '98".into(), "marked")));
