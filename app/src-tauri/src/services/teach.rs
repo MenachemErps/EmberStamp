@@ -1,7 +1,7 @@
 //! Teaching the reader from inside the app.
 //!
-//! The engine side (`ember_core::learn`) does the learning; this is everything around it: where the stamps come
-//! from, running it in the background with progress and a Stop button, what is done with the result, switching
+//! The engine side (`ember_core::learn`) does the learning; this is everything around it: where the stamps
+//! come from, running it in the background with progress and a Stop button, what is done with the result, switching
 //! readers (and going back), saving the weights for the repository, and reading unsure photos again afterwards.
 //!
 //! Rules that hold throughout:
@@ -232,6 +232,9 @@ pub struct Progress {
     pub eta_sec: u32,
     pub history: Vec<(usize, f32)>,
     pub message: String,
+    /// This run was started to go on to its last step even when the test stamps stop improving. It is the choice the run
+    /// was STARTED with, sent with every update, so a window that was closed and opened again still says the right thing.
+    pub no_early_stop: bool,
 }
 
 fn from_train(p: &train::Progress) -> Progress {
@@ -249,6 +252,8 @@ fn from_train(p: &train::Progress) -> Progress {
         eta_sec: p.eta_sec,
         history: p.history.clone(),
         message: p.message.clone(),
+        // filled in by the run, which knows the choice it was started with
+        no_early_stop: false,
     }
 }
 
@@ -480,7 +485,9 @@ fn config_for(thorough: bool, finish: bool, threads: usize) -> train::Config {
 fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, thorough: bool, finish: bool, total_now: usize) -> Finished {
     let state = app.state::<AppState>();
     let root = learn_root(&state);
-    let say = |p: Progress| {
+    // Every update says which kind of run this is, so the window never has to remember it.
+    let say = |mut p: Progress| {
+        p.no_early_stop = finish;
         let _ = app.emit("teach-progress", &p);
     };
     say(Progress { stage: "prepare".to_string(), message: "Getting your stamps ready".to_string(), ..Default::default() });
@@ -709,5 +716,14 @@ mod tests {
         assert_eq!(config_for(false, false, 1).patience, 4);
         assert_eq!(config_for(false, true, 1).patience, usize::MAX);
         assert_eq!(config_for(false, true, 1).max_steps, 1200);
+    }
+
+    /// Every update says which kind of run it belongs to, as a plain true/false the window can read.
+    #[test]
+    fn every_progress_update_says_whether_this_run_stops_early() {
+        let on = serde_json::to_value(Progress { no_early_stop: true, ..Default::default() }).unwrap();
+        assert_eq!(on["noEarlyStop"], serde_json::json!(true));
+        let off = serde_json::to_value(Progress::default()).unwrap();
+        assert_eq!(off["noEarlyStop"], serde_json::json!(false));
     }
 }

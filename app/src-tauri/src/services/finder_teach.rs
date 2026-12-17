@@ -507,6 +507,10 @@ pub struct Progress {
     pub held_n: usize,
     /// (round, score on the tuning photos after it, between 0 and 1), for the chart.
     pub history: Vec<(usize, f32)>,
+    /// This run was started to go on to its last round even when the score stops improving. It is the choice the run was
+    /// STARTED with, sent with every update (and kept in `LAST_PROGRESS`), so a window that was closed and opened again
+    /// still says the right thing.
+    pub no_early_stop: bool,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -790,7 +794,10 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool, no_early_st
     let state = app.state::<AppState>();
     let root = root_of(&state.config_dir);
     let started = Instant::now();
-    let say = |p: Progress| {
+    // Every update says which kind of run this is (and it is what the window gets back if it asks later), so the window
+    // never has to remember it.
+    let say = |mut p: Progress| {
+        p.no_early_stop = no_early_stop;
         if let Ok(mut g) = LAST_PROGRESS.lock() {
             *g = Some(p.clone());
         }
@@ -970,6 +977,7 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool, no_early_st
                             base_map50,
                             held_n,
                             history: history.clone(),
+                            ..Default::default()
                         });
                     }
                 }
@@ -1240,6 +1248,15 @@ mod tests {
         let zero = serde_json::to_value(Progress { base_map50: Some(0.0), ..Default::default() }).unwrap();
         assert!(zero["baseMap50"].is_number(), "{}", zero["baseMap50"]);
         assert_eq!(zero["baseMap50"].as_f64(), Some(0.0));
+    }
+
+    /// Every update says which kind of run it belongs to, as a plain true/false the window can read.
+    #[test]
+    fn every_progress_update_says_whether_this_run_stops_early() {
+        let on = serde_json::to_value(Progress { no_early_stop: true, ..Default::default() }).unwrap();
+        assert_eq!(on["noEarlyStop"], serde_json::json!(true));
+        let off = serde_json::to_value(Progress::default()).unwrap();
+        assert_eq!(off["noEarlyStop"], serde_json::json!(false));
     }
 
     /// A round's score is drawn on a 0-1 scale, so one outside it (a damaged line from the script) is brought to the
