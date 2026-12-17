@@ -315,6 +315,10 @@ pub async fn read_corner(app: AppHandle, id: usize, index: usize) -> Result<Phot
 /// Read a brightened copy of the stamp box now - an explicit action, so it works whatever the "brightened
 /// read" setting says. The box is the one you give (the one you last marked), else the photo's current
 /// best stamp box. A date it finds waits for you to check, like any other (never accepted on its own).
+///
+/// Because you are waiting for this one answer, it tries the whole "lab" of brightened copies (black and white, colour
+/// masks, hue, local contrast, hard masks, other margins - see `ember_core::enhance::read_box_thorough`) for up to a few
+/// seconds, not just the four copies a scan uses. The date most copies agree on wins, and how many agreed is kept with it.
 #[tauri::command]
 pub async fn read_enhanced(app: AppHandle, id: usize, rect: Option<Rect>) -> Result<PhotoRecord, String> {
     blocking(move || {
@@ -336,18 +340,30 @@ pub async fn read_enhanced(app: AppHandle, id: usize, rect: Option<Rect>) -> Res
                 (b.stamp, b.rotation)
             }
         };
-        let found = ember_core::enhance::read_box(&img, stamp, turn, &settings.engine);
+        let lab = ember_core::enhance::read_box_thorough(&img, stamp, turn, &settings.engine);
         let notes = ember_core::diag::take();
         if logger::enabled(1) && !notes.is_empty() {
             logger::write(1, &notes.join("\n"));
         }
-        let Some((reading, variant)) = found else {
-            logger::note(1, || format!("brightened read on photo #{id}: no valid date in box {}", ember_core::diag::rect_text(stamp)));
-            return Err("The brightened copy gave no valid date for that box. Try marking the stamp more tightly (M).".into());
+        let Some((reading, variant)) = lab.found.clone() else {
+            logger::note(1, || format!("brightened read on photo #{id}: no valid date in box {} ({} copies tried)", ember_core::diag::rect_text(stamp), lab.tried));
+            let mut msg = if lab.tried == 0 {
+                "No brightened copy could be made of that box (it is too small, flat, or the trained reader is not available).".to_string()
+            } else {
+                format!("Tried {} different brightened copies of that box and none gave a valid date.", lab.tried)
+            };
+            if !lab.closest.is_empty() {
+                let seen: Vec<String> =
+                    lab.closest.iter().map(|(name, text, conf)| format!("\"{text}\" ({:.0}% sure, {name})", conf * 100.0)).collect();
+                msg.push_str(&format!(" The closest the reader got: {}.", seen.join("; ")));
+            }
+            msg.push_str(" Try marking the stamp more tightly (M), or type the date.");
+            return Err(msg);
         };
+        let how = format!("{variant}; {} of {} copies agree", lab.agree, lab.tried);
         logger::note(1, || {
             format!(
-                "brightened read on photo #{id} (asked for): {variant} {:?} -> {} (confidence {:.2}); it waits for you to check",
+                "brightened read on photo #{id} (asked for): {how} {:?} -> {} (confidence {:.2}); it waits for you to check",
                 reading.text,
                 reading.date.as_deref().unwrap_or("no date"),
                 reading.confidence
@@ -369,7 +385,7 @@ pub async fn read_enhanced(app: AppHandle, id: usize, rect: Option<Rect>) -> Res
             r.date = reading.date.clone();
             r.source = DateSource::Stamp;
             r.status = ReviewStatus::Check;
-            r.enhanced = Some(variant.to_string());
+            r.enhanced = Some(how.clone());
             r.hinted = false;
             r.swapped = false;
             r.note = None;

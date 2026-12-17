@@ -16,6 +16,16 @@
 //! variant is drawn as orange on near-black ([`Render::OrangeOnDark`]) rather than as a grey picture it
 //! has never seen. That this suits the reader is a hypothesis: `examples/enhance_eval.rs` compares it
 //! with [`Render::Gray`] on real crops.
+//!
+//! **Two sizes of fallback.** [`read_box`] tries the four copies above (at most 120 ms) and is what the scan uses.
+//! [`read_box_thorough`] is for the "Try brightened read" button, where you are waiting for one answer and a few
+//! seconds are fine: it also tries a "lab" of about 78 recipes - the stamp's colour as black and white or white on
+//! black, hue and saturation maps, a flat-field (the local background taken away), local contrast, hard black and white
+//! masks (thin and thick), the dots smeared together, brighter and darker curves, the stamp redrawn in yellow or
+//! red, and colour pictures with their levels stretched - and the same recipes again with a tighter and a wider margin
+//! round the box. Every one is a HYPOTHESIS about what the reader finds easy; nobody has measured which help on real
+//! stamps. The answer is the date most recipes agree on, the number that agree is reported, and a date found this way
+//! always waits for you to check it.
 
 use crate::diag;
 use crate::engine::upright_crop;
@@ -376,6 +386,658 @@ pub fn read_box(img: &RgbImage, stamp: Rect, rotation: u16, opts: &EngineOptions
     Some((reading, win.variant.name()))
 }
 
+// ------------------------------------------------------------------------------------------ the lab
+//
+// More ways to make the box easy to read, for the explicit "Try brightened read" button. A recipe is a SOURCE (what
+// is taken from the box: a colour map, the local contrast, ...) then a POST step (a curve, a blur, a hard mask) then a
+// LOOK (how it is drawn for the reader: orange on dark like the reader's training stamps, white on black, black on
+// white, yellow, red); or a COLOUR picture (the box itself with its levels stretched). None of these has been measured on
+// real stamps: they are hypotheses, tried together, and the date most of them agree on wins.
+
+/// What is taken from the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// One of the four copies the scan uses.
+    Existing(Variant),
+    /// How colourful each pixel is, relative to its brightness (a faint orange on grey stands out).
+    Saturation,
+    /// Brightest channel minus darkest channel.
+    Chroma,
+    /// How close the hue is to red-orange-yellow, times how colourful and bright it is.
+    WarmHue,
+    /// (red + green) / 2 minus blue: yellow and orange up, grey and blue down.
+    YellowMinusBlue,
+    /// 255 minus the blue channel: warm stamps are dark in blue.
+    InvBlue,
+    /// The brightness minus its own blurred background: dots on any background, whatever its shade.
+    FlatField,
+    /// The brightness as a score against its neighbourhood (mean and spread): local contrast.
+    LocalNorm,
+}
+
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Source::Existing(v) => v.name(),
+            Source::Saturation => "saturation",
+            Source::Chroma => "chroma",
+            Source::WarmHue => "warm_hue",
+            Source::YellowMinusBlue => "yellow_minus_blue",
+            Source::InvBlue => "inverted_blue",
+            Source::FlatField => "flat_field",
+            Source::LocalNorm => "local_norm",
+        }
+    }
+}
+
+/// What is done to the 0..1 map before it is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Post {
+    Plain,
+    /// Square root: faint things come up.
+    Brighter,
+    /// Squared: only the strong things stay.
+    Darker,
+    /// A one-pixel blur, then stretched again: separate dots run together into strokes.
+    Merge,
+    /// Hard black and white at the level that best separates the two (Otsu's method).
+    Mask,
+    /// The mask with every white pixel grown by one: thin strokes thicker.
+    MaskThick,
+}
+
+impl Post {
+    fn name(self) -> &'static str {
+        match self {
+            Post::Plain => "plain",
+            Post::Brighter => "brighter",
+            Post::Darker => "darker",
+            Post::Merge => "merged_dots",
+            Post::Mask => "mask",
+            Post::MaskThick => "thick_mask",
+        }
+    }
+}
+
+/// How a map is drawn for the reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// Orange on near-black: what the reader's training stamps look like.
+    Orange,
+    Yellow,
+    Red,
+    /// Plain black and white, the stamp white.
+    WhiteOnBlack,
+    /// Plain black and white, the stamp black (like printed text).
+    BlackOnWhite,
+}
+
+impl Look {
+    fn name(self) -> &'static str {
+        match self {
+            Look::Orange => "orange",
+            Look::Yellow => "yellow",
+            Look::Red => "red",
+            Look::WhiteOnBlack => "white_on_black",
+            Look::BlackOnWhite => "black_on_white",
+        }
+    }
+}
+
+/// A colour picture of the box itself, with its levels changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Colour {
+    /// Each colour channel stretched on its own to the full range.
+    AutoLevels,
+    /// The same, then a curve that lifts the dark parts.
+    AutoLevelsBright,
+    /// Colours pushed away from grey more than twice, then stretched.
+    Saturated,
+    /// Each channel minus its own blurred background, then stretched.
+    FlatFieldColour,
+}
+
+impl Colour {
+    fn name(self) -> &'static str {
+        match self {
+            Colour::AutoLevels => "auto_levels",
+            Colour::AutoLevelsBright => "auto_levels_bright",
+            Colour::Saturated => "saturated",
+            Colour::FlatFieldColour => "flat_field_colour",
+        }
+    }
+}
+
+/// One way to make a copy of the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recipe {
+    Map(Source, Post, Look),
+    Colour(Colour),
+}
+
+impl Recipe {
+    pub fn name(self) -> String {
+        match self {
+            Recipe::Map(s, p, l) => format!("{}+{}+{}", s.name(), p.name(), l.name()),
+            Recipe::Colour(c) => format!("colour:{}", c.name()),
+        }
+    }
+}
+
+/// The recipes, most likely first (the first four are exactly the copies the scan uses). The first
+/// [`OTHER_MARGIN_RECIPES`] are also tried with a tighter and a wider margin round the box.
+pub fn thorough_recipes() -> Vec<Recipe> {
+    let four = [
+        Source::Existing(Variant::InkAxis),
+        Source::Existing(Variant::InkAxisTophat),
+        Source::Existing(Variant::RedMinusBlue),
+        Source::Existing(Variant::Red),
+    ];
+    let all = [
+        four[0],
+        four[1],
+        four[2],
+        four[3],
+        Source::Saturation,
+        Source::Chroma,
+        Source::WarmHue,
+        Source::YellowMinusBlue,
+        Source::InvBlue,
+        Source::FlatField,
+        Source::LocalNorm,
+    ];
+    let core = [four[0], four[1], four[2], Source::WarmHue, Source::FlatField];
+    let mut r: Vec<Recipe> = Vec::new();
+    // the four copies the scan uses
+    for s in four {
+        r.push(Recipe::Map(s, Post::Plain, Look::Orange));
+    }
+    // every other source, drawn the same way
+    for s in all.iter().skip(4) {
+        r.push(Recipe::Map(*s, Post::Plain, Look::Orange));
+    }
+    // black and white
+    for s in all {
+        r.push(Recipe::Map(s, Post::Plain, Look::WhiteOnBlack));
+    }
+    // dark stamp on white
+    for s in [four[0], four[1], Source::WarmHue, Source::FlatField, Source::LocalNorm, Source::Saturation] {
+        r.push(Recipe::Map(s, Post::Plain, Look::BlackOnWhite));
+    }
+    // dots run together, hard masks, thick masks - in orange and in black and white
+    for p in [Post::Merge, Post::Mask, Post::MaskThick] {
+        for l in [Look::Orange, Look::WhiteOnBlack] {
+            for s in core {
+                r.push(Recipe::Map(s, p, l));
+            }
+        }
+    }
+    // brighter and darker curves
+    for p in [Post::Brighter, Post::Darker] {
+        for s in [four[0], four[1], four[2], Source::WarmHue] {
+            r.push(Recipe::Map(s, p, Look::Orange));
+        }
+    }
+    // the stamp redrawn in other colours the reader was taught
+    for l in [Look::Yellow, Look::Red] {
+        for s in [four[0], four[1], four[2], Source::WarmHue] {
+            r.push(Recipe::Map(s, Post::Plain, l));
+        }
+    }
+    // colour pictures
+    for c in [Colour::AutoLevels, Colour::AutoLevelsBright, Colour::Saturated, Colour::FlatFieldColour] {
+        r.push(Recipe::Colour(c));
+    }
+    r
+}
+
+// ---- small image tools (own copies, so nothing here depends on code that is not in this file)
+
+/// One pass of a box blur, along rows or down columns, with the edges repeated.
+fn blur_1d(src: &[f32], w: usize, h: usize, r: usize, along_rows: bool) -> Vec<f32> {
+    let mut out = vec![0f32; src.len()];
+    if w == 0 || h == 0 {
+        return out;
+    }
+    if along_rows {
+        for y in 0..h {
+            for x in 0..w {
+                let lo = x.saturating_sub(r);
+                let hi = (x + r).min(w - 1);
+                let mut s = 0f32;
+                for xx in lo..=hi {
+                    s += src[y * w + xx];
+                }
+                out[y * w + x] = s / (hi - lo + 1) as f32;
+            }
+        }
+    } else {
+        for y in 0..h {
+            let lo = y.saturating_sub(r);
+            let hi = (y + r).min(h - 1);
+            for x in 0..w {
+                let mut s = 0f32;
+                for yy in lo..=hi {
+                    s += src[yy * w + x];
+                }
+                out[y * w + x] = s / (hi - lo + 1) as f32;
+            }
+        }
+    }
+    out
+}
+
+/// A square box blur of radius `r` (r = 0 leaves it as it is).
+fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if r == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let across = blur_1d(src, w, h, r, true);
+    blur_1d(&across, w, h, r, false)
+}
+
+/// Every pixel becomes the largest of itself and its eight neighbours.
+fn dilate(m: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut out = m.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let mut best = 0f32;
+            for yy in y.saturating_sub(1)..(y + 2).min(h) {
+                for xx in x.saturating_sub(1)..(x + 2).min(w) {
+                    best = best.max(m[yy * w + xx]);
+                }
+            }
+            out[y * w + x] = best;
+        }
+    }
+    out
+}
+
+/// The level (0..1) that best splits a 0..1 map into dark and bright (Otsu's method). A value above it is "ink".
+fn otsu(m: &[f32]) -> f32 {
+    let mut hist = [0f64; 256];
+    for v in m {
+        hist[(v.clamp(0.0, 1.0) * 255.0).round() as usize] += 1.0;
+    }
+    let total = m.len() as f64;
+    if total == 0.0 {
+        return 0.5;
+    }
+    let sum_all: f64 = hist.iter().enumerate().map(|(i, c)| i as f64 * c).sum();
+    let (mut sum_b, mut w_b, mut best, mut best_t) = (0f64, 0f64, -1f64, 128usize);
+    for t in 0..256 {
+        w_b += hist[t];
+        if w_b == 0.0 {
+            continue;
+        }
+        let w_f = total - w_b;
+        if w_f == 0.0 {
+            break;
+        }
+        sum_b += t as f64 * hist[t];
+        let m_b = sum_b / w_b;
+        let m_f = (sum_all - sum_b) / w_f;
+        let between = w_b * w_f * (m_b - m_f) * (m_b - m_f);
+        if between > best {
+            best = between;
+            best_t = t;
+        }
+    }
+    (best_t as f32 + 0.5) / 255.0
+}
+
+/// Hue in degrees (0..360), saturation and value (0..1) of a pixel given as 0..255 channels.
+fn hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let (r, g, b) = (r / 255.0, g / 255.0, b / 255.0);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if mx == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if mx <= 1e-6 { 0.0 } else { d / mx };
+    (h, s, mx)
+}
+
+/// The stretched 0..1 map of a source (1 = most stamp-like). `None` when there is nothing to show.
+fn source_map(src: Source, img: &RgbImage) -> Option<Vec<f32>> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < MIN_SIDE || h < MIN_SIDE {
+        return None;
+    }
+    let px = img.as_raw();
+    match src {
+        Source::Existing(v) => variant_map(v, img),
+        Source::Saturation => {
+            let x: Vec<f32> = px.chunks_exact(3).map(|p| hsv(p[0] as f32, p[1] as f32, p[2] as f32).1 * 255.0).collect();
+            stretch(&x)
+        }
+        Source::Chroma => {
+            let x: Vec<f32> = px.chunks_exact(3).map(|p| (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) as f32).collect();
+            stretch(&x)
+        }
+        Source::WarmHue => {
+            let x: Vec<f32> = px
+                .chunks_exact(3)
+                .map(|p| {
+                    let (hue, s, v) = hsv(p[0] as f32, p[1] as f32, p[2] as f32);
+                    let mut d = (hue - 25.0).abs();
+                    if d > 180.0 {
+                        d = 360.0 - d;
+                    }
+                    let member = (1.0 - d / 50.0).clamp(0.0, 1.0);
+                    member * s * v * 255.0
+                })
+                .collect();
+            stretch(&x)
+        }
+        Source::YellowMinusBlue => {
+            let x: Vec<f32> = px.chunks_exact(3).map(|p| (p[0] as f32 + p[1] as f32) / 2.0 - p[2] as f32).collect();
+            stretch(&x)
+        }
+        Source::InvBlue => {
+            let x: Vec<f32> = px.chunks_exact(3).map(|p| 255.0 - p[2] as f32).collect();
+            stretch(&x)
+        }
+        Source::FlatField => {
+            let l = luminance(img).data;
+            let blurred = box_blur(&l, w, h, (h / 3).max(3));
+            let x: Vec<f32> = l.iter().zip(blurred.iter()).map(|(a, bl)| a - bl).collect();
+            stretch(&x)
+        }
+        Source::LocalNorm => {
+            let l = luminance(img).data;
+            let r = (h / 3).max(3);
+            let mean = box_blur(&l, w, h, r);
+            let sq: Vec<f32> = l.iter().map(|v| v * v).collect();
+            let mean_sq = box_blur(&sq, w, h, r);
+            // a score of about -3..+5, scaled up so that it has a real range on the 0-255 scale `stretch` expects
+            let x: Vec<f32> = (0..l.len())
+                .map(|i| {
+                    let var = (mean_sq[i] - mean[i] * mean[i]).max(0.0);
+                    (l[i] - mean[i]) / (var.sqrt() + 4.0) * 40.0
+                })
+                .collect();
+            stretch(&x)
+        }
+    }
+}
+
+/// The post step of a recipe on a stretched map.
+fn post(p: Post, m: Vec<f32>, w: usize, h: usize) -> Vec<f32> {
+    match p {
+        Post::Plain => m,
+        Post::Brighter => m.iter().map(|v| v.max(0.0).sqrt()).collect(),
+        Post::Darker => m.iter().map(|v| v * v).collect(),
+        Post::Merge => {
+            let blurred = box_blur(&m, w, h, 1);
+            stretch(&blurred).unwrap_or(m)
+        }
+        Post::Mask => {
+            let t = otsu(&m);
+            m.iter().map(|&v| if v > t { 1.0 } else { 0.0 }).collect()
+        }
+        Post::MaskThick => {
+            let t = otsu(&m);
+            let mask: Vec<f32> = m.iter().map(|&v| if v > t { 1.0 } else { 0.0 }).collect();
+            dilate(&mask, w, h)
+        }
+    }
+}
+
+/// Draw a 0..1 map the way a look says.
+fn render_look(v: &[f32], w: u32, h: u32, look: Look) -> RgbImage {
+    let (peak, floor, invert) = match look {
+        Look::Orange => ([255.0f32, 150.0, 45.0], 6.0f32, false),
+        Look::Yellow => ([255.0, 215.0, 60.0], 6.0, false),
+        Look::Red => ([255.0, 60.0, 40.0], 6.0, false),
+        Look::WhiteOnBlack => ([255.0, 255.0, 255.0], 0.0, false),
+        Look::BlackOnWhite => ([255.0, 255.0, 255.0], 0.0, true),
+    };
+    RgbImage::from_fn(w, h, |x, y| {
+        let mut m = v[y as usize * w as usize + x as usize].clamp(0.0, 1.0);
+        if invert {
+            m = 1.0 - m;
+        }
+        let c = |k: f32| (k * m + floor).round().clamp(0.0, 255.0) as u8;
+        image::Rgb([c(peak[0]), c(peak[1]), c(peak[2])])
+    })
+}
+
+/// Three channels (0..255, or differences) stretched on their own and put together; `gamma` below 1 lifts the dark parts.
+fn levels_to_image(ch: [Vec<f32>; 3], w: u32, h: u32, gamma: f32) -> RgbImage {
+    let mut planes: Vec<Vec<f32>> = Vec::new();
+    for c in ch.iter() {
+        planes.push(stretch(c).unwrap_or_else(|| c.iter().map(|v| (v / 255.0).clamp(0.0, 1.0)).collect()));
+    }
+    RgbImage::from_fn(w, h, |x, y| {
+        let i = y as usize * w as usize + x as usize;
+        let px = |k: usize| (planes[k][i].clamp(0.0, 1.0).powf(gamma) * 255.0).round() as u8;
+        image::Rgb([px(0), px(1), px(2)])
+    })
+}
+
+/// A colour picture of the box with its levels changed. `None` when the box is too small.
+fn colour_image(c: Colour, img: &RgbImage) -> Option<RgbImage> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < MIN_SIDE || h < MIN_SIDE {
+        return None;
+    }
+    let n = w * h;
+    let mut ch = [vec![0f32; n], vec![0f32; n], vec![0f32; n]];
+    for (i, p) in img.as_raw().chunks_exact(3).enumerate() {
+        for k in 0..3 {
+            ch[k][i] = p[k] as f32;
+        }
+    }
+    match c {
+        Colour::AutoLevels | Colour::AutoLevelsBright => {}
+        Colour::Saturated => {
+            for i in 0..n {
+                let l = 0.299 * ch[0][i] + 0.587 * ch[1][i] + 0.114 * ch[2][i];
+                for k in 0..3 {
+                    ch[k][i] = (l + 2.2 * (ch[k][i] - l)).clamp(0.0, 255.0);
+                }
+            }
+        }
+        Colour::FlatFieldColour => {
+            let r = (h / 3).max(3);
+            for k in 0..3 {
+                let blurred = box_blur(&ch[k], w, h, r);
+                for i in 0..n {
+                    ch[k][i] -= blurred[i];
+                }
+            }
+        }
+    }
+    let gamma = if c == Colour::AutoLevelsBright { 0.6 } else { 1.0 };
+    Some(levels_to_image(ch, img.width(), img.height(), gamma))
+}
+
+/// One copy of an upright crop made the way a recipe says: same size as the crop. `None` when the recipe has nothing
+/// to show on this crop (flat, empty, too small).
+pub fn apply_recipe(r: Recipe, img: &RgbImage) -> Option<RgbImage> {
+    match r {
+        Recipe::Colour(c) => colour_image(c, img),
+        Recipe::Map(s, p, l) => {
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let m = source_map(s, img)?;
+            let m = post(p, m, w, h);
+            Some(render_look(&m, img.width(), img.height(), l))
+        }
+    }
+}
+
+// ---- reading with the lab
+
+/// What the reader made of one recipe's copy.
+#[derive(Debug, Clone)]
+struct LabRead {
+    name: String,
+    text: String,
+    date: Option<String>,
+    order: Option<String>,
+    alternatives: Vec<String>,
+    confidence: f32,
+}
+
+/// The date most copies agree on, as (index of the surest read of it, how many copies agree); a tie goes to the surest
+/// reading. Only valid dates vote.
+fn lab_vote(reads: &[LabRead]) -> Option<(usize, usize)> {
+    let mut winner: Option<(usize, f32, usize)> = None;
+    for (i, r) in reads.iter().enumerate() {
+        let Some(d) = r.date.as_deref() else { continue };
+        let (mut count, mut top) = (0usize, i);
+        for (j, o) in reads.iter().enumerate() {
+            if o.date.as_deref() == Some(d) {
+                count += 1;
+                if o.confidence > reads[top].confidence {
+                    top = j;
+                }
+            }
+        }
+        let conf = reads[top].confidence;
+        let better = match winner {
+            None => true,
+            Some((c, cf, _)) => count > c || (count == c && conf > cf),
+        };
+        if better {
+            winner = Some((count, conf, top));
+        }
+    }
+    winner.map(|(c, _, i)| (i, c))
+}
+
+/// No further copy is started after this long (the button waits for the answer, so a few seconds are fine).
+const THOROUGH_MS: u128 = 8000;
+/// Margins round the box, in digit heights: the normal one first, then tighter and wider.
+const MARGINS: [f32; 3] = [0.5, 0.2, 1.0];
+/// Only this many of the first recipes are tried with the other margins.
+pub const OTHER_MARGIN_RECIPES: usize = 12;
+/// Stop as soon as this many copies agree on one date.
+const STOP_AT_AGREE: usize = 5;
+
+/// What the lab found.
+#[derive(Debug, Clone, Default)]
+pub struct Thorough {
+    /// The reading (confidence capped at 0.5, `corner` = `Custom`) and the name of the recipe that read it best.
+    pub found: Option<(Reading, String)>,
+    /// How many copies agreed on that date.
+    pub agree: usize,
+    /// How many copies were made and read.
+    pub tried: usize,
+    /// When nothing gave a date: the surest few different texts the reader saw, as (recipe, text, confidence).
+    pub closest: Vec<(String, String, f32)>,
+}
+
+/// [`read_box`] for the "Try brightened read" button: the same box, but every recipe of the lab, with three margins, until
+/// [`STOP_AT_AGREE`] copies agree or the time is up. Never changes anything: the caller decides what to do with the answer,
+/// and a date found this way always waits for a check.
+pub fn read_box_thorough(img: &RgbImage, stamp: Rect, rotation: u16, opts: &EngineOptions) -> Thorough {
+    let mut out = Thorough::default();
+    if !stampnet::available() {
+        return out;
+    }
+    let started = Instant::now();
+    let stamp = stamp.clamp_to(img.width(), img.height());
+    if stamp.w < 8 || stamp.h < 8 {
+        return out;
+    }
+    let recipes = thorough_recipes();
+    let mut reads: Vec<LabRead> = Vec::new();
+    'margins: for (mi, margin) in MARGINS.iter().enumerate() {
+        let pad = ((stamp.w.min(stamp.h) as f32) * margin).round() as u32;
+        let padded = Rect::new(stamp.x.saturating_sub(pad), stamp.y.saturating_sub(pad), stamp.w + 2 * pad, stamp.h + 2 * pad)
+            .clamp_to(img.width(), img.height());
+        let crop = capped(upright_crop(img, padded, rotation));
+        let limit = if mi == 0 { recipes.len() } else { OTHER_MARGIN_RECIPES.min(recipes.len()) };
+        for r in recipes.iter().take(limit) {
+            if started.elapsed().as_millis() > THOROUGH_MS {
+                break 'margins;
+            }
+            let Some(e) = apply_recipe(*r, &crop) else { continue };
+            out.tried += 1;
+            let Some(nr) = stampnet::read(&e, opts) else { continue };
+            let first = nr.dates.first();
+            let date = first.map(|d| d.date.format("%Y-%m-%d").to_string()).filter(|d| year_ok(d, opts));
+            let (order, alternatives) = match (&date, first) {
+                (Some(_), Some(f)) => (
+                    Some(f.order.to_string()),
+                    nr.dates.iter().skip(1).take(3).map(|d| d.date.format("%Y-%m-%d").to_string()).collect::<Vec<String>>(),
+                ),
+                _ => (None, Vec::new()),
+            };
+            let name = if mi == 0 { r.name() } else { format!("{} (margin {:.1})", r.name(), margin) };
+            reads.push(LabRead { name, text: nr.text.clone(), date, order, alternatives, confidence: nr.confidence });
+            if let Some((_, agree)) = lab_vote(&reads) {
+                if agree >= STOP_AT_AGREE {
+                    break 'margins;
+                }
+            }
+        }
+    }
+    // what the reader saw, surest first, each different text once (for the message when nothing gave a date)
+    let mut sorted: Vec<&LabRead> = reads.iter().filter(|r| !r.text.trim().is_empty()).collect();
+    sorted.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(Ordering::Equal));
+    let mut seen: Vec<String> = Vec::new();
+    for r in sorted {
+        if seen.contains(&r.text) {
+            continue;
+        }
+        seen.push(r.text.clone());
+        out.closest.push((r.name.clone(), r.text.clone(), r.confidence));
+        if out.closest.len() >= 3 {
+            break;
+        }
+    }
+    let win = lab_vote(&reads);
+    diag::note(diag::BASIC, || {
+        let per: Vec<String> = reads
+            .iter()
+            .map(|r| format!("{} {:?} -> {}", r.name, r.text, r.date.as_deref().unwrap_or("no date")))
+            .collect();
+        format!(
+            "  thorough brightened read of box {} ({} copies made, {} read, {} ms; {}): {}",
+            diag::rect_text(stamp),
+            out.tried,
+            reads.len(),
+            started.elapsed().as_millis(),
+            match win {
+                Some((_, n)) => format!("{n} agree"),
+                None => "no date".to_string(),
+            },
+            if per.is_empty() { "no copy could be made".to_string() } else { per.join("; ") }
+        )
+    });
+    if let Some((i, agree)) = win {
+        let w = &reads[i];
+        if let Some(date) = w.date.clone() {
+            out.agree = agree;
+            out.found = Some((
+                Reading {
+                    text: w.text.clone(),
+                    date: Some(date),
+                    order: w.order.clone(),
+                    alternatives: w.alternatives.clone(),
+                    confidence: w.confidence.min(CONFIDENCE_CAP),
+                    strength: 0.0,
+                    corner: Corner::Custom,
+                    stamp,
+                    rotation: norm_rotation(rotation as i32),
+                },
+                w.name.clone(),
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +1292,170 @@ mod tests {
         assert!(!year_ok("2099-07-15", &opts));
         assert!(!year_ok("1900-01-01", &opts));
         assert!(!year_ok("98", &opts));
+    }
+
+    // ---- the lab
+
+    #[test]
+    fn the_lab_starts_with_the_four_old_copies_and_has_no_repeats() {
+        let all = thorough_recipes();
+        assert!(all.len() >= 60, "{}", all.len());
+        for (i, v) in VARIANTS.iter().enumerate() {
+            assert_eq!(all[i], Recipe::Map(Source::Existing(*v), Post::Plain, Look::Orange), "recipe {i}");
+        }
+        let names: std::collections::HashSet<String> = all.iter().map(|r| r.name()).collect();
+        assert_eq!(names.len(), all.len(), "two recipes have the same name");
+        assert!(OTHER_MARGIN_RECIPES <= all.len());
+    }
+
+    #[test]
+    fn most_lab_copies_can_be_made_from_a_faint_orange_stamp_and_all_keep_the_size() {
+        let s = scene([235.0, 120.0, 70.0], 5);
+        let all = thorough_recipes();
+        let mut made = 0;
+        for r in &all {
+            if let Some(img) = apply_recipe(*r, &s.img) {
+                assert_eq!(img.dimensions(), s.img.dimensions(), "{}", r.name());
+                made += 1;
+            }
+        }
+        assert!(made * 2 >= all.len(), "only {made} of {} could be made", all.len());
+    }
+
+    #[test]
+    fn the_lab_does_not_panic_on_tiny_or_extreme_crops_or_a_flat_one() {
+        let mut rng = Lcg(11);
+        for (w, h) in [(1u32, 1u32), (2, 2), (3, 3), (4, 4), (5, 5), (400, 3), (3, 400), (400, 8), (8, 400), (16, 5), (97, 31)] {
+            let img = RgbImage::from_fn(w, h, |_, _| {
+                let v = (128.0 + 60.0 * rng.noise()) as u8;
+                image::Rgb([v, v, v])
+            });
+            for r in thorough_recipes() {
+                if let Some(out) = apply_recipe(r, &img) {
+                    assert_eq!(out.dimensions(), (w, h), "{} {}x{}", r.name(), w, h);
+                }
+            }
+        }
+        let flat = RgbImage::from_pixel(120, 40, image::Rgb([120, 110, 100]));
+        for r in thorough_recipes() {
+            if let Some(out) = apply_recipe(r, &flat) {
+                assert_eq!(out.dimensions(), (120, 40), "{}", r.name());
+            }
+        }
+    }
+
+    #[test]
+    fn the_warm_hue_picture_lights_an_orange_stamp_but_not_a_green_one() {
+        let orange = scene([235.0, 120.0, 70.0], 7);
+        let green = scene([70.0, 215.0, 90.0], 7);
+        let o = contrast(&source_map(Source::WarmHue, &orange.img).expect("warm hue"), &orange.dots, &orange.bg);
+        let g = match source_map(Source::WarmHue, &green.img) {
+            Some(m) => contrast(&m, &green.dots, &green.bg),
+            None => -1.0,
+        };
+        assert!(o > 3.0, "orange {o}");
+        assert!(g < 0.0, "green {g}");
+    }
+
+    #[test]
+    fn the_flat_field_takes_a_shaded_background_away() {
+        // the same dots on a background that gets brighter from left to right
+        let s = scene([235.0, 120.0, 70.0], 9);
+        let mut shaded = s.img.clone();
+        for y in 0..H {
+            for x in 0..W {
+                let add = (x as f32 / W as f32 * 40.0) as u8;
+                let p = shaded.get_pixel_mut(x as u32, y as u32);
+                for k in 0..3 {
+                    p.0[k] = p.0[k].saturating_add(add);
+                }
+            }
+        }
+        let m = source_map(Source::FlatField, &shaded).expect("flat field");
+        assert!(contrast(&m, &s.dots, &s.bg) > 2.0);
+    }
+
+    #[test]
+    fn a_mask_is_only_zeros_and_ones_and_the_thick_mask_has_at_least_as_many_ones() {
+        let s = scene([235.0, 120.0, 70.0], 3);
+        let m = source_map(Source::Existing(Variant::InkAxisTophat), &s.img).expect("map");
+        let thin = post(Post::Mask, m.clone(), W, H);
+        let thick = post(Post::MaskThick, m, W, H);
+        assert!(thin.iter().all(|v| *v == 0.0 || *v == 1.0));
+        let ones = |x: &Vec<f32>| x.iter().filter(|v| **v == 1.0).count();
+        assert!(ones(&thin) > 0, "the mask is empty");
+        assert!(ones(&thick) >= ones(&thin));
+    }
+
+    #[test]
+    fn otsu_puts_its_level_between_two_clusters() {
+        let mut m = vec![0.1f32; 50];
+        m.extend(vec![0.9f32; 50]);
+        let t = otsu(&m);
+        assert!(t > 0.1 && t < 0.9, "{t}");
+        assert_eq!(otsu(&[]), 0.5);
+    }
+
+    #[test]
+    fn a_blur_keeps_a_flat_picture_flat_and_a_dilation_grows_one_pixel_to_nine() {
+        let flat = vec![5.0f32; 30 * 20];
+        let b = box_blur(&flat, 30, 20, 3);
+        assert!(b.iter().all(|v| (v - 5.0).abs() < 1e-4));
+        assert_eq!(box_blur(&flat, 30, 20, 0), flat);
+        let mut m = vec![0.0f32; 7 * 7];
+        m[3 * 7 + 3] = 1.0;
+        let d = dilate(&m, 7, 7);
+        assert_eq!(d.iter().filter(|v| **v == 1.0).count(), 9);
+    }
+
+    #[test]
+    fn the_hue_of_orange_is_about_twenty_degrees_and_grey_has_none() {
+        let (h, s, v) = hsv(235.0, 120.0, 70.0);
+        assert!((h - 18.2).abs() < 1.0 && s > 0.6 && v > 0.9, "{h} {s} {v}");
+        let (_, s_grey, _) = hsv(100.0, 100.0, 100.0);
+        assert_eq!(s_grey, 0.0);
+        let (h_green, _, _) = hsv(70.0, 215.0, 90.0);
+        assert!(h_green > 110.0 && h_green < 140.0, "{h_green}");
+    }
+
+    #[test]
+    fn auto_levels_stretches_a_dim_picture_to_the_full_range() {
+        let img = RgbImage::from_fn(60, 20, |x, y| image::Rgb([(40 + x % 50) as u8, (30 + y) as u8, (60 + x % 20) as u8]));
+        let out = colour_image(Colour::AutoLevels, &img).expect("a picture");
+        let top = out.pixels().map(|p| p.0[0]).max().unwrap_or(0);
+        assert!(top >= 240, "{top}");
+    }
+
+    #[test]
+    fn black_on_white_is_the_opposite_of_white_on_black() {
+        let white = render_look(&[0.0, 1.0], 2, 1, Look::WhiteOnBlack);
+        let black = render_look(&[0.0, 1.0], 2, 1, Look::BlackOnWhite);
+        assert_eq!(white.get_pixel(0, 0).0, [0, 0, 0]);
+        assert_eq!(white.get_pixel(1, 0).0, [255, 255, 255]);
+        assert_eq!(black.get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(black.get_pixel(1, 0).0, [0, 0, 0]);
+        assert_eq!(render_look(&[1.0], 1, 1, Look::Orange).get_pixel(0, 0).0, [255, 156, 51]);
+    }
+
+    fn lab(name: &str, date: Option<&str>, conf: f32) -> LabRead {
+        LabRead { name: name.into(), text: "x".into(), date: date.map(String::from), order: None, alternatives: vec![], confidence: conf }
+    }
+
+    #[test]
+    fn the_lab_vote_says_how_many_copies_agree() {
+        let reads = [
+            lab("a", Some("1998-07-15"), 0.4),
+            lab("b", Some("1998-07-16"), 0.9),
+            lab("c", Some("1998-07-15"), 0.3),
+            lab("d", None, 0.95),
+        ];
+        let (i, n) = lab_vote(&reads).expect("a winner");
+        assert_eq!(n, 2);
+        assert_eq!(reads[i].name, "a", "the surest of the two that agree");
+        assert!(lab_vote(&[]).is_none());
+        assert!(lab_vote(&[lab("e", None, 0.9)]).is_none());
+        // a tie goes to the surest reading
+        let tie = [lab("f", Some("1998-07-15"), 0.4), lab("g", Some("1998-07-16"), 0.6)];
+        assert_eq!(lab_vote(&tie), Some((1, 1)));
     }
 }
