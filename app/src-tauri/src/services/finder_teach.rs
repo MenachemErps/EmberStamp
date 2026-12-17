@@ -606,8 +606,9 @@ pub fn status(app: &AppHandle) -> Status {
 // ------------------------------------------------------------------------------------------ the run
 
 /// Start a run in the background. Progress arrives as `finder-progress` events, the end as `finder-finished`.
-/// `from_original` starts again from the built-in finder even when one of yours is in use.
-pub fn start(app: &AppHandle, from_original: bool) -> Result<(), String> {
+/// `from_original` starts again from the built-in finder even when one of yours is in use. `no_early_stop` goes on to
+/// the last round even when the score stops improving (the best round is still the one kept).
+pub fn start(app: &AppHandle, from_original: bool, no_early_stop: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("A finder run is already going.".to_string());
@@ -637,7 +638,7 @@ pub fn start(app: &AppHandle, from_original: bool) -> Result<(), String> {
     }
     let app2 = app.clone();
     std::thread::spawn(move || {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&app2, dirs, from_original)));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&app2, dirs, from_original, no_early_stop)));
         let fin = match res {
             Ok(f) => f,
             Err(_) => fail("The finder run stopped unexpectedly. Nothing was changed."),
@@ -765,6 +766,15 @@ fn parse_base(text: &str) -> Option<(f32, usize)> {
     Some((score, n))
 }
 
+/// A score from the script as a number the window can draw: one that is not a number (or is infinite) counts as 0.
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
 fn num(v: &serde_json::Value, group: &str, key: &str) -> f32 {
     v.get(group).and_then(|g| g.get(key)).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32
 }
@@ -773,7 +783,7 @@ fn count_of(v: &serde_json::Value, key: &str) -> usize {
     v.get(key).and_then(|x| x.as_u64()).unwrap_or(0) as usize
 }
 
-fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished {
+fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool, no_early_stop: bool) -> Finished {
     let state = app.state::<AppState>();
     let root = root_of(&state.config_dir);
     let started = Instant::now();
@@ -817,9 +827,10 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
     logger::write(
         1,
         &format!(
-            "finder: teaching from {} boxes folder(s); starting from {}",
+            "finder: teaching from {} boxes folder(s); starting from {}{}",
             dirs.len(),
-            if base_pt.is_some() { prev.as_deref().unwrap_or("your finder") } else { "the built-in finder" }
+            if base_pt.is_some() { prev.as_deref().unwrap_or("your finder") } else { "the built-in finder" },
+            if no_early_stop { "; not stopping early" } else { "" }
         ),
     );
 
@@ -833,6 +844,9 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
     cmd.current_dir(&run_dir);
     if let Some(p) = &base_pt {
         cmd.arg("--base").arg(p);
+    }
+    if no_early_stop {
+        cmd.arg("--no-early-stop");
     }
     cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUNBUFFERED", "1");
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -931,7 +945,7 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
                     if parts.len() == 3 {
                         let step: usize = parts[0].parse().unwrap_or(0);
                         let steps: usize = parts[1].parse().unwrap_or(0);
-                        let map50: f32 = parts[2].parse().unwrap_or(0.0);
+                        let map50: f32 = finite_or_zero(parts[2].parse().unwrap_or(0.0));
                         best = best.max(map50);
                         history.retain(|h| h.0 < step);
                         history.push((step, map50));
@@ -1212,6 +1226,16 @@ mod tests {
     }
 
     #[test]
+    fn a_score_that_is_not_a_number_is_drawn_as_zero() {
+        assert_eq!(finite_or_zero(0.5), 0.5);
+        assert_eq!(finite_or_zero(f32::NAN), 0.0);
+        assert_eq!(finite_or_zero(f32::INFINITY), 0.0);
+        assert_eq!(finite_or_zero(f32::NEG_INFINITY), 0.0);
+        // Rust's parser accepts the text "nan", which is how one could arrive here from the script's output
+        assert!("nan".parse::<f32>().is_ok());
+    }
+
+    #[test]
     fn what_the_window_missed_is_kept_until_it_is_dismissed() {
         let fin = Finished { ok: true, improved: true, ..Default::default() };
         *LAST_FINISHED.lock().unwrap() = Some(fin);
@@ -1267,6 +1291,8 @@ mod tests {
         // the run says WHICH rule a finder failed, and exports the finder whether or not it was clearly better
         assert!(SCRIPT.contains("def judge("));
         assert!(SCRIPT.contains("\"reasons\": reasons"));
+        // the window can ask the script to go on to the last round
+        assert!(SCRIPT.contains("--no-early-stop"));
         // built from parts: the push tooling rewrites literal web addresses
         let slashes = format!(":{}", "//");
         assert!(!SCRIPT.contains(&slashes), "no literal web addresses in the script");
