@@ -31,8 +31,9 @@ export const api = {
 
   /** What the app can learn from, what it has been taught, and whether a run can start. */
   teachStatus: () => invoke<TeachStatus>("teach_status"),
-  /** Teach the reader from the confirmed stamps, in the background (`thorough` = the longer run). */
-  teachStart: (thorough?: boolean) => invoke<void>("teach_start", { thorough: thorough ?? false }),
+  /** Teach the reader from the confirmed stamps, in the background (`thorough` = the longer run; `finish` = do not stop early when the test stamps stop improving). */
+  teachStart: (thorough?: boolean, finish?: boolean) =>
+    invoke<void>("teach_start", { thorough: thorough ?? false, finish: finish ?? false }),
   /** Stop the run; nothing is changed. */
   teachStop: () => invoke<void>("teach_stop"),
   /** Switch to a saved reader, or (null) back to the one built into the program. */

@@ -61,6 +61,15 @@ export interface FinderProgress {
   best: number;
   etaSec: number;
   message: string;
+  /**
+   * How well the finder you have scores on the tuning photos before any teaching, between 0 and 1. null = the script has
+   * not said (yet, or it could not): 0 is a real score and is not the same as not knowing.
+   */
+  baseMap50: number | null;
+  /** How many tuning photos there are (0 until the script has said). */
+  heldN: number;
+  /** [round, score on the tuning photos after it, between 0 and 1], for the chart. */
+  history: Array<[number, number]>;
 }
 
 export interface FinderFinished {
@@ -90,8 +99,9 @@ export interface FinderFinished {
 export const finderApi = {
   /** What is in use, what has been taught, and whether a run can start. */
   status: () => invoke<FinderStatus>("finder_status"),
-  /** Teach the finder on your confirmed photos, in the background (`fromOriginal` = start again from the built-in one). */
-  start: (fromOriginal?: boolean) => invoke<void>("finder_start", { fromOriginal: fromOriginal ?? false }),
+  /** Teach the finder on your confirmed photos, in the background (`fromOriginal` = start again from the built-in one; `noEarlyStop` = keep going to the last round even when the score stops improving). */
+  start: (fromOriginal?: boolean, noEarlyStop?: boolean) =>
+    invoke<void>("finder_start", { fromOriginal: fromOriginal ?? false, noEarlyStop: noEarlyStop ?? false }),
   /** Stop the run; nothing is changed. */
   stop: () => invoke<void>("finder_stop"),
   /** The result of the last run has been shown; forget it. */

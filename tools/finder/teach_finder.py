@@ -12,6 +12,7 @@ the report says which rule it failed, and the program offers "Use it anyway".
     python teach_finder.py "<teaching folder>" --prepare-only      # just build and check the training set
     python teach_finder.py "<teaching folder>" --resume            # carry on a run that was stopped
     python teach_finder.py "<teaching folder>" --base my_finder.pt # start from your own finder instead of Will Pike's
+    python teach_finder.py "<teaching folder>" --no-early-stop     # go on to the last round even when the score stops improving
 
 The app runs this same script (Settings > Teaching > step 3, Teach the stamp finder) and reads its progress lines (--machine).
 
@@ -372,6 +373,15 @@ def score(weights, data_yaml, imgsz, batch, out: Path, name: str):
     return r
 
 
+def tune_map50(weights, data_yaml, imgsz, batch, out: Path, name: str):
+    """mAP at 0.5 of these weights on the TUNING photos - the photos every teaching round is scored on - so it is the
+    starting point of the app's chart. (The test photos are kept for the final before/after, not for this.)"""
+    from ultralytics import YOLO
+    m = YOLO(str(weights)).val(data=str(data_yaml), split="val", imgsz=imgsz, batch=batch, workers=0, plots=False,
+                               verbose=False, project=str(out), name=name, exist_ok=True)
+    return float(m.box.map50)
+
+
 def export_onnx(weights, imgsz):
     """Export the way the build does (tools/finder/export_finder.py): opset 12 and the classic output layout first,
     because that is what the program's own ONNX runtime is known to load. A finder that cannot be loaded there is
@@ -493,7 +503,9 @@ def teach(base: Path, data_yaml: Path, out: Path, a):
                 model.add_callback("on_fit_epoch_end", epoch_callback)
             model.train(
                 data=str(data_yaml), epochs=a.epochs, imgsz=a.imgsz, batch=b, workers=0,
-                project=str(out), name="train", exist_ok=True, patience=15, seed=0,
+                # patience = rounds in a row without a better tuning score before it stops; with --no-early-stop it is
+                # one more than the number of rounds, so it can never be reached
+                project=str(out), name="train", exist_ok=True, patience=(a.epochs + 1 if a.no_early_stop else 15), seed=0,
                 # optimizer="auto" would pick its own learning rate and ignore lr0; fine-tuning needs a small, known one
                 optimizer="AdamW", lr0=0.0005, lrf=0.1, warmup_epochs=1, close_mosaic=5, mosaic=0.5,
                 # a stamp is never mirrored or tilted on a print, so the picture is not either
@@ -525,6 +537,8 @@ def main():
     ap.add_argument("--all-kinds", action="store_true", help="also use boxes marked loose or check")
     ap.add_argument("--prepare-only", action="store_true", help="build and check the training set, then stop")
     ap.add_argument("--resume", action="store_true", help="carry on the last run from train/weights/last.pt")
+    ap.add_argument("--no-early-stop", action="store_true",
+                    help="go on to the last round even when the tuning score stops improving (the best round is still kept)")
     ap.add_argument("--machine", action="store_true", help="print @@ progress lines for the app")
     a = ap.parse_args()
     MACHINE = a.machine
@@ -571,6 +585,12 @@ def main():
     say("STAGE", "baseline|Testing the finder you have now")
     print("Testing the finder you have now on the test photos ...", flush=True)
     before = score(base, data_yaml, a.imgsz, a.batch, out, "test_before")
+    if MACHINE:
+        # the dashed starting line of the app's chart: the finder you have now, on the tuning photos the rounds are scored on
+        try:
+            say("BASE", f"{tune_map50(base, data_yaml, a.imgsz, a.batch, out, 'tune_before'):.4f} {n['tune']}")
+        except Exception as e:  # a courtesy line: never worth losing the run over
+            print(f"could not score the finder you have on the tuning photos ({e!r}); the chart will have no starting line", flush=True)
 
     where, device_warning = device_note()
     print(f"Teaching will run on {where}.", flush=True)
@@ -586,9 +606,14 @@ def main():
         model = YOLO(str(last))
         if MACHINE:
             model.add_callback("on_fit_epoch_end", epoch_callback)
+        if a.no_early_stop:
+            # a resumed run takes its settings, patience included, from the checkpoint, so the patience given to
+            # train() below would be ignored: switch the early stop off on the trainer itself when it starts
+            model.add_callback("on_train_start", no_early_stop_callback)
         model.train(resume=True)
     else:
-        print(f"Teaching for up to {a.epochs} rounds (it stops early when it stops getting better). "
+        print(f"Teaching for up to {a.epochs} rounds "
+              f"({'it goes on to the last round' if a.no_early_stop else 'it stops early when it stops getting better'}). "
               f"last.pt is saved after every round, so you can stop with Ctrl+C and use --resume.", flush=True)
         teach(base, data_yaml, out, a)
     best = out / "train" / "weights" / "best.pt"
@@ -637,6 +662,19 @@ def main():
         "better": bool(better), "reasons": reasons, "onnx": wrote, "exportError": export_error, "base": str(base),
         "minutes": round((time.time() - started) / 60, 1), "message": verdict,
     }, indent=2), encoding="utf-8")
+
+
+def no_early_stop_callback(trainer):
+    """Called by ultralytics when training starts, on a resumed run with --no-early-stop: make the trainer's early stop
+    wait forever. Never raises (a message says so when this version of ultralytics does not look the way it expects)."""
+    try:
+        stopper = getattr(trainer, "stopper", None)
+        if stopper is None:
+            raise AttributeError("no stopper on the trainer")
+        stopper.patience = float("inf")
+        print("Early stopping is switched off for this resumed run.", flush=True)
+    except Exception as e:
+        print(f"could not switch off early stopping on this ultralytics version ({e!r}); the run may still stop early", flush=True)
 
 
 _epoch_started = [None]

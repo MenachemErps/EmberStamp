@@ -23,6 +23,16 @@ function when(secs: number): string {
   return new Date(secs * 1000).toLocaleString();
 }
 
+/** "Keep teaching to the end": remembered while the program is open (the Settings page is built again on every visit). */
+let keepGoing = false;
+
+/**
+ * Whether the run that is going now was started to go on to its last step: the choice it was STARTED with, which is not
+ * always the switch (the small offer in Review always starts a run that stops early). `null` = no run was started from
+ * this window, so the switch is the best there is to go by. Shared by every card in the window, and cleared when a run ends.
+ */
+let runFinish: boolean | null = null;
+
 /**
  * Teach the reader (step 2 of Settings > Teaching): teach the part that reads the digits from the stamps you have
  * confirmed. One button. It shows what it has to learn from, runs in the background with a progress bar and a Stop
@@ -41,6 +51,7 @@ export class TeachCard extends LitElement {
     dismissed: { state: true },
     sure: { state: true },
     stopping: { state: true },
+    finish: { state: true },
   };
   declare compact: boolean;
   declare status: TeachStatus | null;
@@ -52,6 +63,8 @@ export class TeachCard extends LitElement {
   /** Which risky action is waiting for a second click ("anyway", or "del:<id>"). */
   declare sure: string | null;
   declare stopping: boolean;
+  /** Go on to the last step instead of stopping when the test stamps stop improving. */
+  declare finish: boolean;
 
   private unlisten: Array<() => void> = [];
   private gone = false;
@@ -68,6 +81,7 @@ export class TeachCard extends LitElement {
     this.dismissed = false;
     this.sure = null;
     this.stopping = false;
+    this.finish = keepGoing;
   }
 
   connectedCallback() {
@@ -104,6 +118,7 @@ export class TeachCard extends LitElement {
   }
 
   private async finished(f: TeachFinished) {
+    runFinish = null;
     this.result = f;
     this.progress = null;
     this.stopping = false;
@@ -114,15 +129,30 @@ export class TeachCard extends LitElement {
     }
   }
 
-  private async start(thorough: boolean) {
+  private setFinish(on: boolean) {
+    this.finish = on;
+    keepGoing = on;
+  }
+
+  /** Does the run that is going stop early? What it was started with if this window started it, else the switch. */
+  private goesToEnd(): boolean {
+    return runFinish ?? this.finish;
+  }
+
+  /** `finish` is the choice for this run; left out, it is the switch in this card. */
+  private async start(thorough: boolean, finish?: boolean) {
     if (this.busy) return;
     this.result = null;
     this.note = null;
     this.sure = null;
     this.dismissed = false;
     this.busy = "Starting";
+    const choice = finish ?? this.finish;
+    // set before asking, so a run that ends at once clears it (it is put back if the run could not start)
+    const before = runFinish;
+    runFinish = choice;
     try {
-      await api.teachStart(thorough);
+      await api.teachStart(thorough, choice);
       // the run may already be over (a quick failure), in which case the result is here and must not be undone
       if (this.result === null) {
         if (this.status) this.status = { ...this.status, running: true };
@@ -134,6 +164,7 @@ export class TeachCard extends LitElement {
         }
       }
     } catch (e) {
+      runFinish = before;
       this.note = { text: errorText(e), error: true };
     } finally {
       this.busy = null;
@@ -265,6 +296,8 @@ export class TeachCard extends LitElement {
       .chart { width: 100%; height: 56px; }
       .chart polyline { fill: none; stroke: var(--md-sys-color-primary); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
       .chart line { stroke: var(--md-sys-color-outline); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+      .opt { display: flex; align-items: center; gap: 16px; }
+      .opt .text { flex: 1; min-width: 0; }
       .reader { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--md-sys-color-outline-variant); }
       .reader:last-child { border-bottom: 0; }
       .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); font-size: 12px; margin-left: 6px; }
@@ -321,13 +354,20 @@ export class TeachCard extends LitElement {
       ${s.builtInChanged
         ? html`<div class="body-medium" role="status">This version of the program came with a different built-in reader than the one your taught reader started from. Your taught reader is still in use; teaching again will start from it.</div>`
         : nothing}
+      <div class="opt">
+        <div class="text">
+          <div class="body-large">Keep teaching to the end</div>
+          <div class="body-medium muted">Off: a run stops early once the test stamps stop improving for a while. On: it goes on to its last step, and still keeps the best reader it found along the way. Stop ends it at any time.</div>
+        </div>
+        <md-switch ?selected=${this.finish} @change=${(e: Event) => this.setFinish((e.target as HTMLElement & { selected: boolean }).selected)}></md-switch>
+      </div>
       <div class="r">
         <md-filled-button ?disabled=${!!this.busy || s.ready !== null} title="Up to 1,200 steps, about 20 minutes at most; the first layers are left alone"
           @click=${() => void this.start(false)}><md-icon slot="icon">school</md-icon>Teach now</md-filled-button>
         <md-text-button ?disabled=${!!this.busy || s.ready !== null} title="Up to 6,000 steps (as long as a full PC run) and every layer is adjusted - can take up to about 2 hours"
           @click=${() => void this.start(true)}>Long run (up to 6,000 steps)</md-text-button>
       </div>
-      <div class="body-small muted">Teach now: up to 1,200 steps. Long run: up to 6,000. Both stop early once the test stamps stop improving.</div>
+      <div class="body-small muted">Teach now: up to 1,200 steps. Long run: up to 6,000. ${this.finish ? "Neither stops early." : "Both stop early once the test stamps stop improving."}</div>
       ${s.ready ? html`<div class="body-medium muted">${s.ready}</div>` : nothing}`;
   }
 
@@ -365,7 +405,7 @@ export class TeachCard extends LitElement {
       </div>
       <div class="body-medium">${this.stopping ? "Stopping\u2026 nothing will be changed." : p?.message ?? "Working\u2026"}</div>
       ${p && stage === "train"
-        ? html`<div class="body-medium muted">Step ${p.step} of up to ${p.steps} \u00b7 ${wait(p.etaSec)} left at most - it stops sooner if it stops getting better.</div>`
+        ? html`<div class="body-medium muted">Step ${p.step} of up to ${p.steps} \u00b7 ${wait(p.etaSec)} left at most${this.goesToEnd() ? " - it will not stop early." : " - it stops sooner if it stops getting better."}</div>`
         : nothing}
       ${p && p.heldN > 0 && stage !== "prepare"
         ? html`<div class="body-medium">Reads ${pct(p.heldStart)} of the ${p.heldN} test stamps right to begin with; ${pct(p.heldBest)} at best so far.</div>${this.chart(p)}`
@@ -488,7 +528,7 @@ export class TeachCard extends LitElement {
       <div class="body-medium">You have ${s.counts.usable} confirmed stamps${fresh}. Teach the reader from them, so it reads your photos better next time?</div>
       ${this.note ? html`<div class="body-small">${this.note.text}</div>` : nothing}
       <div class="r">
-        <md-filled-tonal-button ?disabled=${!!this.busy} @click=${() => void this.start(false)}><md-icon slot="icon">school</md-icon>Teach now</md-filled-tonal-button>
+        <md-filled-tonal-button ?disabled=${!!this.busy} @click=${() => void this.start(false, false)}><md-icon slot="icon">school</md-icon>Teach now</md-filled-tonal-button>
         <md-text-button @click=${() => (this.dismissed = true)}>Not now</md-text-button>
       </div>
     </div>`;

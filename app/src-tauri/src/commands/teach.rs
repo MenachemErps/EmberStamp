@@ -13,15 +13,16 @@ pub async fn teach_status(app: AppHandle) -> Result<Status, String> {
     blocking(move || Ok(teach::status(&app))).await
 }
 
-/// Start a run in the background (`thorough` = the longer one). Progress comes as events.
+/// Start a run in the background (`thorough` = the longer one; `finish` = do not stop early when the test stamps stop
+/// improving). Progress comes as events.
 #[tauri::command]
-pub async fn teach_start(app: AppHandle, thorough: Option<bool>) -> Result<(), String> {
+pub async fn teach_start(app: AppHandle, thorough: Option<bool>, finish: Option<bool>) -> Result<(), String> {
     blocking(move || {
         // Both kinds of teaching use every core; running them together would make each crawl.
         if finder_teach::running() {
             return Err("Wait for the stamp finder teaching run to finish (or stop it) first.".to_string());
         }
-        teach::start(&app, thorough.unwrap_or(false))
+        teach::start(&app, thorough.unwrap_or(false), finish.unwrap_or(false))
     })
     .await
 }
