@@ -27,6 +27,13 @@ function when(secs: number): string {
 let keepGoing = false;
 
 /**
+ * Whether the run that is going now was started to go on to its last step: the choice it was STARTED with, which is not
+ * always the switch (the small offer in Review always starts a run that stops early). `null` = no run was started from
+ * this window, so the switch is the best there is to go by. Shared by every card in the window, and cleared when a run ends.
+ */
+let runFinish: boolean | null = null;
+
+/**
  * Teach the reader (step 2 of Settings > Teaching): teach the part that reads the digits from the stamps you have
  * confirmed. One button. It shows what it has to learn from, runs in the background with a progress bar and a Stop
  * button, tests the new reader on stamps it never trained on, and only switches to it if it is clearly better (with
@@ -111,6 +118,7 @@ export class TeachCard extends LitElement {
   }
 
   private async finished(f: TeachFinished) {
+    runFinish = null;
     this.result = f;
     this.progress = null;
     this.stopping = false;
@@ -126,6 +134,11 @@ export class TeachCard extends LitElement {
     keepGoing = on;
   }
 
+  /** Does the run that is going stop early? What it was started with if this window started it, else the switch. */
+  private goesToEnd(): boolean {
+    return runFinish ?? this.finish;
+  }
+
   /** `finish` is the choice for this run; left out, it is the switch in this card. */
   private async start(thorough: boolean, finish?: boolean) {
     if (this.busy) return;
@@ -134,8 +147,12 @@ export class TeachCard extends LitElement {
     this.sure = null;
     this.dismissed = false;
     this.busy = "Starting";
+    const choice = finish ?? this.finish;
+    // set before asking, so a run that ends at once clears it (it is put back if the run could not start)
+    const before = runFinish;
+    runFinish = choice;
     try {
-      await api.teachStart(thorough, finish ?? this.finish);
+      await api.teachStart(thorough, choice);
       // the run may already be over (a quick failure), in which case the result is here and must not be undone
       if (this.result === null) {
         if (this.status) this.status = { ...this.status, running: true };
@@ -147,6 +164,7 @@ export class TeachCard extends LitElement {
         }
       }
     } catch (e) {
+      runFinish = before;
       this.note = { text: errorText(e), error: true };
     } finally {
       this.busy = null;
@@ -387,7 +405,7 @@ export class TeachCard extends LitElement {
       </div>
       <div class="body-medium">${this.stopping ? "Stopping\u2026 nothing will be changed." : p?.message ?? "Working\u2026"}</div>
       ${p && stage === "train"
-        ? html`<div class="body-medium muted">Step ${p.step} of up to ${p.steps} \u00b7 ${wait(p.etaSec)} left at most${this.finish ? " - it will not stop early." : " - it stops sooner if it stops getting better."}</div>`
+        ? html`<div class="body-medium muted">Step ${p.step} of up to ${p.steps} \u00b7 ${wait(p.etaSec)} left at most${this.goesToEnd() ? " - it will not stop early." : " - it stops sooner if it stops getting better."}</div>`
         : nothing}
       ${p && p.heldN > 0 && stage !== "prepare"
         ? html`<div class="body-medium">Reads ${pct(p.heldStart)} of the ${p.heldN} test stamps right to begin with; ${pct(p.heldBest)} at best so far.</div>${this.chart(p)}`
