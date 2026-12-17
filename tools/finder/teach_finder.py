@@ -372,6 +372,15 @@ def score(weights, data_yaml, imgsz, batch, out: Path, name: str):
     return r
 
 
+def tune_map50(weights, data_yaml, imgsz, batch, out: Path, name: str):
+    """mAP at 0.5 of these weights on the TUNING photos - the photos every teaching round is scored on - so it is the
+    starting point of the app's chart. (The test photos are kept for the final before/after, not for this.)"""
+    from ultralytics import YOLO
+    m = YOLO(str(weights)).val(data=str(data_yaml), split="val", imgsz=imgsz, batch=batch, workers=0, plots=False,
+                               verbose=False, project=str(out), name=name, exist_ok=True)
+    return float(m.box.map50)
+
+
 def export_onnx(weights, imgsz):
     """Export the way the build does (tools/finder/export_finder.py): opset 12 and the classic output layout first,
     because that is what the program's own ONNX runtime is known to load. A finder that cannot be loaded there is
@@ -571,6 +580,12 @@ def main():
     say("STAGE", "baseline|Testing the finder you have now")
     print("Testing the finder you have now on the test photos ...", flush=True)
     before = score(base, data_yaml, a.imgsz, a.batch, out, "test_before")
+    if MACHINE:
+        # the dashed starting line of the app's chart: the finder you have now, on the tuning photos the rounds are scored on
+        try:
+            say("BASE", f"{tune_map50(base, data_yaml, a.imgsz, a.batch, out, 'tune_before'):.4f} {n['tune']}")
+        except Exception as e:  # a courtesy line: never worth losing the run over
+            print(f"could not score the finder you have on the tuning photos ({e!r}); the chart will have no starting line", flush=True)
 
     where, device_warning = device_note()
     print(f"Teaching will run on {where}.", flush=True)
