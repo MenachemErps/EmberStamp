@@ -176,7 +176,11 @@ export class ReviewPage extends LitElement {
   private async load(id: number, withPreview: boolean) {
     const t = ++this.token;
     try {
-      const [pv, vw] = await Promise.all([withPreview ? api.photoPreview(id, 1800) : Promise.resolve(null), api.stampViews(id)]);
+      const pv = withPreview ? await api.photoPreview(id, 1800) : null;
+      if (t !== this.token) return;
+      // The preview call warms the Rust image cache; loading both at once makes each read the same
+      // network photo independently before either one has populated it.
+      const vw = await api.stampViews(id);
       if (t !== this.token) return;
       if (pv) {
         const old = this.previewUrl;
