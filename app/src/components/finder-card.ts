@@ -27,6 +27,9 @@ function when(secs: number): string {
   return new Date(secs * 1000).toLocaleString();
 }
 
+/** "Keep teaching to the end": remembered while the program is open (the Settings page is built again on every visit). */
+let keepGoing = false;
+
 /**
  * The stamp finder (step 3 of Settings > Teaching): the model that says where on a whole photo the date stamp is. The one
  * built into the program is Will Pike's and is always the default. This card teaches a copy of it on your own confirmed
@@ -44,6 +47,7 @@ export class FinderCard extends LitElement {
     sure: { state: true },
     stopping: { state: true },
     fromOriginal: { state: true },
+    finish: { state: true },
   };
   declare status: FinderStatus | null;
   declare progress: FinderProgress | null;
@@ -55,6 +59,8 @@ export class FinderCard extends LitElement {
   declare stopping: boolean;
   /** Start the next run again from the built-in finder even though one of yours is in use. */
   declare fromOriginal: boolean;
+  /** Go on to the last round instead of stopping when the score on the tuning photos stops improving. */
+  declare finish: boolean;
 
   private unlisten: Array<() => void> = [];
   private gone = false;
@@ -70,6 +76,7 @@ export class FinderCard extends LitElement {
     this.sure = null;
     this.stopping = false;
     this.fromOriginal = false;
+    this.finish = keepGoing;
   }
 
   connectedCallback() {
@@ -134,6 +141,11 @@ export class FinderCard extends LitElement {
     }
   }
 
+  private setFinish(on: boolean) {
+    this.finish = on;
+    keepGoing = on;
+  }
+
   private async start() {
     if (this.busy) return;
     this.result = null;
@@ -141,7 +153,7 @@ export class FinderCard extends LitElement {
     this.sure = null;
     this.busy = "Starting";
     try {
-      await finderApi.start(this.fromOriginal);
+      await finderApi.start(this.fromOriginal, this.finish);
       // the run may already be over (a quick failure), in which case the result is here and must not be undone
       if (this.result === null) {
         if (this.status) this.status = { ...this.status, running: true };
@@ -352,6 +364,13 @@ export class FinderCard extends LitElement {
               <md-switch ?selected=${this.fromOriginal} @change=${(e: Event) => (this.fromOriginal = (e.target as HTMLElement & { selected: boolean }).selected)}></md-switch>
             </div>`
           : html`<div class="body-medium muted">The next run starts from Will Pike's finder${s.active ? " (your finder here was loaded from a file, so there is nothing of it to carry on from)" : ""}.</div>`}
+        <div class="opt">
+          <div class="text">
+            <div class="body-large">Keep teaching to the end</div>
+            <div class="body-medium muted">Off: a run stops early when the score on the tuning photos stops improving for a while. On: it goes on to its last round, and still keeps the best round it found. Stop ends it at any time.</div>
+          </div>
+          <md-switch ?selected=${this.finish} @change=${(e: Event) => this.setFinish((e.target as HTMLElement & { selected: boolean }).selected)}></md-switch>
+        </div>
         <div class="r">
           <md-filled-button ?disabled=${!!this.busy || s.ready !== null} @click=${() => void this.start()}><md-icon slot="icon">school</md-icon>Teach the finder</md-filled-button>
           <md-outlined-button ?disabled=${!!this.busy} @click=${() => void this.importFile()}><md-icon slot="icon">upload_file</md-icon>Use a finder file\u2026</md-outlined-button>
@@ -379,7 +398,7 @@ export class FinderCard extends LitElement {
     const sy = (v: number) => 38 - ((v - lo) / span) * 36;
     const pts = h.map((x) => `${((x[0] / maxX) * 100).toFixed(1)},${sy(x[1]).toFixed(1)}`).join(" ");
     const start = base === null ? nothing : svg`<line x1="0" x2="100" y1=${sy(base).toFixed(1)} y2=${sy(base).toFixed(1)}></line>`;
-    return html`<svg class="chart" viewBox="0 0 100 40" preserveAspectRatio="none" aria-label="How well the finder scores on the tuning photos, round by round">
+    return html`<svg class="chart" role="img" viewBox="0 0 100 40" preserveAspectRatio="none" aria-label="How well the finder scores on the tuning photos, round by round">
       ${start}
       <polyline points=${pts}></polyline>
     </svg>`;
@@ -402,7 +421,7 @@ export class FinderCard extends LitElement {
       </div>
       <div class="body-medium">${this.stopping ? "Stopping\u2026 nothing will be changed." : p?.message || "Working\u2026"}</div>
       ${p && stage === "train"
-        ? html`<div class="body-medium muted">${p.etaSec > 0 ? `${wait(p.etaSec)} left at most - ` : ""}it stops sooner if it stops getting better.</div>
+        ? html`<div class="body-medium muted">${p.etaSec > 0 ? `${wait(p.etaSec)} left at most - ` : ""}${this.finish ? "it will not stop early." : "it stops sooner if it stops getting better."}</div>
             ${p.best > 0
               ? html`<div class="body-medium">${p.baseMap50 > 0 ? `Scores ${pct(p.baseMap50)} on the ${p.heldN} tuning photos to begin with; ` : "Scores "}${pct(p.map50)} now, ${pct(p.best)} at best so far.</div>
                 ${this.chart(p)}
