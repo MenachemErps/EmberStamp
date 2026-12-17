@@ -45,12 +45,39 @@ fn name_key(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/").to_lowercase()
 }
 
-/// A file name no earlier photo in this save was written under. A second photo called `IMG_1.jpg` becomes
-/// `IMG_1_2.jpg`, a third `IMG_1_3.jpg`, and so on. Returns the name and whether it had to be changed.
-/// Without this, a folder with sub-folders (each with its own `IMG_0001.jpg`) saved the later photos over the
-/// earlier ones, and the summary still counted every one as saved.
-fn unique_target(target: PathBuf, used: &mut HashSet<String>) -> (PathBuf, bool) {
-    if used.insert(name_key(&target)) {
+/// Is `a` the same file as `b`, even when the two are written differently (another capital letter, a `..`)?
+fn same_path(a: &Path, b: &Path) -> bool {
+    if name_key(a) == name_key(b) {
+        return true;
+    }
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Is there a file at `target` that a save must not replace? Anything already in the output folder is one - an unrelated
+/// scan with the same name, or the original of another photo when the folder is also read as a source - except:
+/// * a copy of THIS photo saved earlier in this session (`own_previous`, from the photo's own record): saving again
+///   replaces it, as it always did, so a second save does not leave a pile of `_2` copies;
+/// * the photo's own file (`src`): that is not an unrelated file, and the saver refuses it with its own, clearer message
+///   ("the output folder is the photo's own folder");
+/// * anything, when the originals are being changed in place (the target IS the source, and a backup is made first).
+fn is_taken(target: &Path, src: &Path, own_previous: Option<&str>, in_place: bool) -> bool {
+    if in_place || !target.exists() {
+        return false;
+    }
+    if own_previous.map_or(false, |o| name_key(Path::new(o)) == name_key(target)) {
+        return false;
+    }
+    !same_path(target, src)
+}
+
+/// A file name that nothing is using: not an earlier photo in this save, and (`taken`) not a file that is already there
+/// and must not be replaced. A second photo called `IMG_1.jpg` becomes `IMG_1_2.jpg`, a third `IMG_1_3.jpg`, and so on.
+/// Returns the name and whether it had to be changed.
+/// Without the first check, a folder with sub-folders (each with its own `IMG_0001.jpg`) saved the later photos over the
+/// earlier ones, and the summary still counted every one as saved. Without the second, a photo called like a file that was
+/// already in the output folder replaced it, without a word.
+fn unique_target(target: PathBuf, used: &mut HashSet<String>, taken: &dyn Fn(&Path) -> bool) -> (PathBuf, bool) {
+    if !taken(&target) && used.insert(name_key(&target)) {
         return (target, false);
     }
     let stem = target.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -62,7 +89,7 @@ fn unique_target(target: PathBuf, used: &mut HashSet<String>) -> (PathBuf, bool)
             None => format!("{stem}_{n}"),
         };
         let candidate = target.with_file_name(name);
-        if used.insert(name_key(&candidate)) {
+        if !taken(&candidate) && used.insert(name_key(&candidate)) {
             return (candidate, true);
         }
         n += 1;
@@ -109,7 +136,7 @@ pub fn export_photos(app: AppHandle, options: ExportOptions, include_unchecked: 
             || (include_unchecked && r.status == ReviewStatus::Check);
         let date = r.date.as_deref().and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
         if let (true, Some(d)) = (wanted, date) {
-            jobs.push((r.id, r.path.clone(), d, r.rotation));
+            jobs.push((r.id, r.path.clone(), d, r.rotation, r.exported_to.clone()));
         }
     }
     let total = jobs.len();
@@ -128,16 +155,17 @@ pub fn export_photos(app: AppHandle, options: ExportOptions, include_unchecked: 
         let mut per_day: HashMap<NaiveDate, u32> = HashMap::new();
         let mut used: HashSet<String> = HashSet::new();
         let mut results = Vec::with_capacity(total);
-        for (i, (id, path, date, rotation)) in jobs.into_iter().enumerate() {
+        for (i, (id, path, date, rotation, previous)) in jobs.into_iter().enumerate() {
             let seq = per_day.entry(date).or_insert(0);
             let src = Path::new(&path);
             let res = match target_for(src, date, &options) {
                 Ok(t) => {
-                    let (target, renamed) = unique_target(t, &mut used);
+                    let taken = |p: &Path| is_taken(p, src, previous.as_deref(), options.in_place);
+                    let (target, renamed) = unique_target(t, &mut used, &taken);
                     let mut res = guarded_export(src, &target, date, *seq, rotation, &options);
                     if renamed && res.error.is_none() {
                         let shown = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                        let why = format!("saved as {shown} because another photo in this save already has that name");
+                        let why = format!("saved as {shown} because that name was already taken (by another photo in this save, or by a file already in the folder, which was left as it is)");
                         res.note = Some(match res.note.take() {
                             Some(old) => format!("{old}; {why}"),
                             None => why,
@@ -198,19 +226,81 @@ pub fn reveal(path: String) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn temp(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("retrodate-export-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn two_photos_with_one_name_get_two_files() {
         let mut used = HashSet::new();
+        let free = |_: &Path| false;
         let a = PathBuf::from("out/IMG_1.jpg");
-        assert_eq!(unique_target(a.clone(), &mut used), (a.clone(), false));
-        assert_eq!(unique_target(a.clone(), &mut used), (PathBuf::from("out/IMG_1_2.jpg"), true));
+        assert_eq!(unique_target(a.clone(), &mut used, &free), (a.clone(), false));
+        assert_eq!(unique_target(a.clone(), &mut used, &free), (PathBuf::from("out/IMG_1_2.jpg"), true));
         // capital letters do not make a different file on Windows
-        assert_eq!(unique_target(PathBuf::from("OUT/img_1.JPG"), &mut used), (PathBuf::from("OUT/img_1_3.JPG"), true));
+        assert_eq!(unique_target(PathBuf::from("OUT/img_1.JPG"), &mut used, &free), (PathBuf::from("OUT/img_1_3.JPG"), true));
         // a different folder is a different file
-        assert_eq!(unique_target(PathBuf::from("out/1998/IMG_1.jpg"), &mut used), (PathBuf::from("out/1998/IMG_1.jpg"), false));
+        assert_eq!(unique_target(PathBuf::from("out/1998/IMG_1.jpg"), &mut used, &free), (PathBuf::from("out/1998/IMG_1.jpg"), false));
         // no extension
         let mut used = HashSet::new();
-        assert_eq!(unique_target(PathBuf::from("out/scan"), &mut used), (PathBuf::from("out/scan"), false));
-        assert_eq!(unique_target(PathBuf::from("out/scan"), &mut used), (PathBuf::from("out/scan_2"), true));
+        assert_eq!(unique_target(PathBuf::from("out/scan"), &mut used, &free), (PathBuf::from("out/scan"), false));
+        assert_eq!(unique_target(PathBuf::from("out/scan"), &mut used, &free), (PathBuf::from("out/scan_2"), true));
+    }
+
+    /// A file that is already in the output folder is not replaced: the photo is saved under another name beside it.
+    #[test]
+    fn a_file_already_in_the_output_folder_is_not_replaced() {
+        let out = temp("taken");
+        std::fs::write(out.join("scan.jpg"), b"unrelated").unwrap();
+        std::fs::write(out.join("scan_2.jpg"), b"also unrelated").unwrap();
+        let src = temp("taken-src").join("scan.jpg");
+        let taken = |p: &Path| is_taken(p, &src, None, false);
+        let (t, renamed) = unique_target(out.join("scan.jpg"), &mut HashSet::new(), &taken);
+        assert_eq!((t, renamed), (out.join("scan_3.jpg"), true), "both names were taken, so the next one");
+        // a name nothing has is used as it is
+        let (t, renamed) = unique_target(out.join("other.jpg"), &mut HashSet::new(), &taken);
+        assert_eq!((t, renamed), (out.join("other.jpg"), false));
+        assert_eq!(std::fs::read(out.join("scan.jpg")).unwrap(), b"unrelated", "nothing was touched");
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// A second save of the same photo replaces its own earlier copy (in this session) instead of piling up `_2` copies.
+    #[test]
+    fn a_photos_own_earlier_copy_is_replaced_and_in_place_never_renames() {
+        let out = temp("own");
+        std::fs::write(out.join("scan.jpg"), b"my earlier copy").unwrap();
+        let src = temp("own-src").join("scan.jpg");
+        let own = out.join("scan.jpg").to_string_lossy().to_string();
+        let taken = |p: &Path| is_taken(p, &src, Some(&own), false);
+        assert_eq!(unique_target(out.join("scan.jpg"), &mut HashSet::new(), &taken), (out.join("scan.jpg"), false));
+        // the same name from a different photo (no earlier copy of its own) is taken
+        let other = |p: &Path| is_taken(p, &src, None, false);
+        assert_eq!(unique_target(out.join("scan.jpg"), &mut HashSet::new(), &other), (out.join("scan_2.jpg"), true));
+        // changing the originals in place: the file is its own target, never a name to avoid
+        let in_place = |p: &Path| is_taken(p, &src, None, true);
+        assert_eq!(unique_target(out.join("scan.jpg"), &mut HashSet::new(), &in_place), (out.join("scan.jpg"), false));
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// The photo's own file in the output folder is left for the saver, which refuses it with a clear message - it must not
+    /// quietly become a copy beside the original.
+    #[test]
+    fn the_photos_own_file_is_not_treated_as_a_name_to_avoid() {
+        let dir = temp("self");
+        let src = dir.join("scan.jpg");
+        std::fs::write(&src, b"the photo").unwrap();
+        assert!(!is_taken(&src, &src, None, false));
+        // written another way (a detour through a sub-folder), it is still the same file
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let detour = dir.join("sub").join("..").join("scan.jpg");
+        assert!(!is_taken(&detour, &src, None, false));
+        // another photo's file with another name is taken
+        let other = dir.join("other.jpg");
+        std::fs::write(&other, b"another photo").unwrap();
+        assert!(is_taken(&other, &src, None, false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
