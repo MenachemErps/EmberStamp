@@ -499,6 +499,12 @@ pub struct Progress {
     pub best: f32,
     pub eta_sec: u32,
     pub message: String,
+    /// How well the finder you have scores on the TUNING photos (mAP at 0.5) before any teaching - the dashed line of
+    /// the chart - and how many tuning photos there are. 0 and 0 until the script has said (it does so only when it can).
+    pub base_map50: f32,
+    pub held_n: usize,
+    /// (round, score on the tuning photos after it), for the chart.
+    pub history: Vec<(usize, f32)>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -748,6 +754,17 @@ fn for_each_line<R: Read>(r: R, mut f: impl FnMut(&str)) {
     }
 }
 
+/// The text after `@@BASE`: the score of the finder you have on the tuning photos, and how many tuning photos there are.
+fn parse_base(text: &str) -> Option<(f32, usize)> {
+    let mut it = text.split_whitespace();
+    let score: f32 = it.next()?.parse().ok()?;
+    let n: usize = it.next()?.parse().ok()?;
+    if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+        return None;
+    }
+    Some((score, n))
+}
+
 fn num(v: &serde_json::Value, group: &str, key: &str) -> f32 {
     v.get(group).and_then(|g| g.get(key)).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32
 }
@@ -867,6 +884,9 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
     // what Python tells us, line by line
     let mut stage = "prepare".to_string();
     let mut best = 0.0f32;
+    let mut base_map50 = 0.0f32;
+    let mut held_n = 0usize;
+    let mut history: Vec<(usize, f32)> = Vec::new();
     let mut first_epoch: Option<Instant> = None;
     let mut error_line: Option<String> = None;
     if let Some(out) = stdout {
@@ -883,7 +903,15 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
                 "STAGE" => {
                     let (name, msg) = text.split_once('|').unwrap_or((text, ""));
                     stage = name.to_string();
-                    say(Progress { stage: stage.clone(), message: msg.to_string(), best, ..Default::default() });
+                    say(Progress {
+                        stage: stage.clone(),
+                        message: msg.to_string(),
+                        best,
+                        base_map50,
+                        held_n,
+                        history: history.clone(),
+                        ..Default::default()
+                    });
                 }
                 "PREP" => {
                     let nums: Vec<usize> = text.split_whitespace().filter_map(|t| t.parse().ok()).collect();
@@ -905,6 +933,8 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
                         let steps: usize = parts[1].parse().unwrap_or(0);
                         let map50: f32 = parts[2].parse().unwrap_or(0.0);
                         best = best.max(map50);
+                        history.retain(|h| h.0 < step);
+                        history.push((step, map50));
                         let t0 = *first_epoch.get_or_insert_with(Instant::now);
                         let eta = if step > 1 && steps >= step {
                             let per = t0.elapsed().as_secs_f32() / (step - 1) as f32;
@@ -920,7 +950,16 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool) -> Finished
                             best,
                             eta_sec: eta,
                             message: format!("Teaching the finder: round {step} of up to {steps}"),
+                            base_map50,
+                            held_n,
+                            history: history.clone(),
                         });
+                    }
+                }
+                "BASE" => {
+                    if let Some((s, n)) = parse_base(text) {
+                        base_map50 = s;
+                        held_n = n;
                     }
                 }
                 "ERROR" => error_line = Some(text.to_string()),
@@ -1151,6 +1190,25 @@ mod tests {
         assert_eq!(marker("  5%|## | 3/60 00:12\r 6%|## | 4/60\r@@EPOCH 3 60 0.5000"), Some(("EPOCH", "3 60 0.5000")));
         assert_eq!(marker("@@ERROR Not enough yet"), Some(("ERROR", "Not enough yet")));
         assert_eq!(marker("just some output"), None);
+    }
+
+    #[test]
+    fn the_score_of_the_finder_you_have_is_read_from_the_script_line() {
+        assert_eq!(marker("@@BASE 0.5000 23"), Some(("BASE", "0.5000 23")));
+        assert_eq!(parse_base("0.5000 23"), Some((0.5, 23)));
+        assert_eq!(parse_base("0.5"), None, "the number of photos is missing");
+        assert_eq!(parse_base("nan 3"), None);
+        assert_eq!(parse_base("1.5 3"), None, "a score is between 0 and 1");
+        assert_eq!(parse_base("x y"), None);
+    }
+
+    #[test]
+    fn the_chart_numbers_go_to_the_window_as_pairs() {
+        let p = Progress { history: vec![(1, 0.5), (2, 0.75)], base_map50: 0.25, held_n: 7, ..Default::default() };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["history"], serde_json::json!([[1, 0.5], [2, 0.75]]));
+        assert_eq!(v["baseMap50"], serde_json::json!(0.25));
+        assert_eq!(v["heldN"], serde_json::json!(7));
     }
 
     #[test]
