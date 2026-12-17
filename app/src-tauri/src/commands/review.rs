@@ -15,6 +15,10 @@ use tauri::{AppHandle, Emitter, Manager};
 /// over made its record (sent to the window on every change) grow without end.
 const MAX_CANDIDATES: usize = 8;
 
+/// What a change meant for one photo says when that photo is not the one with that number any more (a folder was read
+/// again in between).
+const PHOTOS_REPLACED: &str = "The folder was read again, so that change was not applied. Look at the photo again and repeat it.";
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preview {
@@ -67,6 +71,17 @@ fn is_decided(s: ReviewStatus) -> bool {
 ///   `now` is): the slow answer would otherwise turn your Enter back into "check".
 fn keep_decision(explicit: bool, at_start: ReviewStatus, now: ReviewStatus) -> bool {
     is_decided(now) && (!explicit || !is_decided(at_start))
+}
+
+/// Change photo number `id` - but with `expected_path`, only if it is still that file. The window knows the photos by their
+/// number, and reading a new folder replaces the whole list, so a change the window made a moment before (a date typed, a
+/// turn) could otherwise land on whatever other photo has that number now. Without a path it is a plain
+/// [`AppState::update_record`].
+fn update_expecting<F: FnOnce(&mut PhotoRecord)>(state: &AppState, id: usize, expected_path: Option<&str>, f: F) -> Result<PhotoRecord, String> {
+    match expected_path {
+        Some(p) => state.update_record_if(id, p, f).map_err(|e| if e.starts_with("the photos were replaced") { PHOTOS_REPLACED.to_string() } else { e }),
+        None => state.update_record(id, f),
+    }
 }
 
 /// The whole scan, shrunk for the screen.
@@ -470,13 +485,14 @@ pub struct DecisionNotice {
 }
 
 /// Type a date (or clear it to leave the photo undated). Saving the training crop, the marks file and the
-/// neighbours' notes take a moment, so it runs off the window's own thread.
+/// neighbours' notes take a moment, so it runs off the window's own thread. `expected_path` is the file of the photo the
+/// window means: if photo number `id` is another file by now (a folder was read again), nothing is changed.
 #[tauri::command]
-pub async fn set_date(app: AppHandle, id: usize, date: Option<String>) -> Result<PhotoRecord, String> {
-    blocking(move || set_date_now(&app, id, date)).await
+pub async fn set_date(app: AppHandle, id: usize, date: Option<String>, expected_path: Option<String>) -> Result<PhotoRecord, String> {
+    blocking(move || set_date_now(&app, id, date, expected_path.as_deref())).await
 }
 
-fn set_date_now(app: &AppHandle, id: usize, date: Option<String>) -> Result<PhotoRecord, String> {
+fn set_date_now(app: &AppHandle, id: usize, date: Option<String>, expected_path: Option<&str>) -> Result<PhotoRecord, String> {
     let state = app.state::<AppState>();
     let date = date.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
     if let Some(d) = &date {
@@ -486,7 +502,7 @@ fn set_date_now(app: &AppHandle, id: usize, date: Option<String>) -> Result<Phot
     }
     // How the photo stands now, so Undo can put it back.
     let mut before: Option<undo::Snapshot> = None;
-    let rec = state.update_record(id, |r| {
+    let rec = update_expecting(&state, id, expected_path, |r| {
         before = Some(undo::snapshot(r));
         match date {
             Some(d) => {
@@ -538,7 +554,7 @@ fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>, group: u
     let rec = state.record(id)?;
     if let Some(p) = expected_path {
         if rec.path != p {
-            return Err("the photos were replaced".into());
+            return Err(PHOTOS_REPLACED.into());
         }
     }
     if rec.date.is_none() {
@@ -560,11 +576,12 @@ fn confirm_one(app: &AppHandle, id: usize, expected_path: Option<&str>, group: u
     Ok((confirmed, remembered))
 }
 
-/// Accept the date as shown (off the window's own thread, like [`set_date`]).
+/// Accept the date as shown (off the window's own thread, like [`set_date`]). `expected_path` is the file of the photo the
+/// window means: if photo number `id` is another file by now, nothing is confirmed.
 #[tauri::command]
-pub async fn confirm(app: AppHandle, id: usize) -> Result<PhotoRecord, String> {
+pub async fn confirm(app: AppHandle, id: usize, expected_path: Option<String>) -> Result<PhotoRecord, String> {
     blocking(move || {
-        let (done, remembered) = confirm_one(&app, id, None, undo::new_group())?;
+        let (done, remembered) = confirm_one(&app, id, expected_path.as_deref(), undo::new_group())?;
         if remembered {
             announce(&app, format!("Confirmed {}: {}", done.name, done.date.as_deref().unwrap_or("")));
         }
@@ -700,12 +717,14 @@ pub async fn reread_with_neighbors(app: AppHandle) -> Result<usize, String> {
     .await
 }
 
-/// Turn the photo (clockwise degrees to view it upright; saved as EXIF orientation).
-/// A turn you make yourself is never changed by auto-rotate.
+/// Turn the photo (clockwise degrees to view it upright; saved as EXIF orientation). A turn you make yourself is kept by
+/// the scan and by "Auto-rotate all"; "Auto-rotate" on this one photo (O) is a request about it, so it may replace it.
+/// `expected_path` is the file of the photo the window means: if photo number `id` is another file by now (a folder was read
+/// again), nothing is changed.
 #[tauri::command]
-pub fn set_rotation(app: AppHandle, id: usize, rotation: i32) -> Result<PhotoRecord, String> {
+pub fn set_rotation(app: AppHandle, id: usize, rotation: i32, expected_path: Option<String>) -> Result<PhotoRecord, String> {
     let state = app.state::<AppState>();
-    state.update_record(id, |r| {
+    update_expecting(&state, id, expected_path.as_deref(), |r| {
         r.rotation = ember_core::norm_rotation(rotation);
         r.rotation_by = RotationSource::Manual;
     })
@@ -720,7 +739,8 @@ fn rotate_ai_allowed(settings: &Settings) -> bool {
 
 /// Work out which way up this photo goes, by asking the AI to look at the picture. Only a SURE answer turns the photo; with no
 /// AI available, or an unsure one, the photo is left exactly as it is and the error says why. A turn you make yourself WHILE
-/// this is being worked out is kept.
+/// this is being worked out is kept. A turn you made BEFORE is replaced by a sure answer: you asked about this one photo, and
+/// (unlike "Auto-rotate all", which skips such photos) pressing it here is the request. R turns it back.
 #[tauri::command]
 pub async fn auto_rotate(app: AppHandle, id: usize, use_ai: Option<bool>) -> Result<PhotoRecord, String> {
     blocking(move || {
@@ -891,5 +911,29 @@ mod tests {
         assert!(!keep_decision(true, Check, Check));
         // the slow answer for a corner is dropped the same way
         assert!(keep_decision(false, Check, Confirmed));
+    }
+
+    /// The window knows photos by number; a folder read again replaces the list. A change made for photo 0 must not land on the
+    /// other photo that has number 0 afterwards.
+    #[test]
+    fn a_change_meant_for_one_photo_does_not_land_on_another_after_the_folder_is_read_again() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("retrodate-review-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = AppState::load(dir);
+        *st.records.lock().unwrap() = vec![PhotoRecord::new(0, std::path::PathBuf::from("a.jpg"))];
+        // the photo the window shows is still number 0: the change is made
+        let r = update_expecting(&st, 0, Some("a.jpg"), |r| r.rotation = 90).unwrap();
+        assert_eq!(r.rotation, 90);
+        // a folder was read again: number 0 is another photo now
+        *st.records.lock().unwrap() = vec![PhotoRecord::new(0, std::path::PathBuf::from("b.jpg"))];
+        let late = update_expecting(&st, 0, Some("a.jpg"), |r| r.rotation = 180);
+        assert_eq!(late.unwrap_err(), PHOTOS_REPLACED);
+        assert_eq!(st.record(0).unwrap().rotation, 0, "the new photo was left alone");
+        // a number that is not there says so
+        assert!(update_expecting(&st, 5, Some("a.jpg"), |_| {}).is_err());
+        // with no path given it is the plain change, as before
+        let r = update_expecting(&st, 0, None, |r| r.rotation = 270).unwrap();
+        assert_eq!(r.rotation, 270);
     }
 }
