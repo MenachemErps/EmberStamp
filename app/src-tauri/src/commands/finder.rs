@@ -10,10 +10,11 @@ pub async fn finder_status(app: AppHandle) -> Result<Status, String> {
     blocking(move || Ok(finder_teach::status(&app))).await
 }
 
-/// Start a run in the background (`from_original` = start again from the built-in finder). Progress comes as events.
+/// Start a run in the background (`from_original` = start again from the built-in finder; `no_early_stop` = keep going
+/// to the last round even when the score stops improving). Progress comes as events.
 #[tauri::command]
-pub async fn finder_start(app: AppHandle, from_original: Option<bool>) -> Result<(), String> {
-    blocking(move || finder_teach::start(&app, from_original.unwrap_or(false))).await
+pub async fn finder_start(app: AppHandle, from_original: Option<bool>, no_early_stop: Option<bool>) -> Result<(), String> {
+    blocking(move || finder_teach::start(&app, from_original.unwrap_or(false), no_early_stop.unwrap_or(false))).await
 }
 
 /// Stop the run; nothing is changed.

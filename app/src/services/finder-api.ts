@@ -95,8 +95,9 @@ export interface FinderFinished {
 export const finderApi = {
   /** What is in use, what has been taught, and whether a run can start. */
   status: () => invoke<FinderStatus>("finder_status"),
-  /** Teach the finder on your confirmed photos, in the background (`fromOriginal` = start again from the built-in one). */
-  start: (fromOriginal?: boolean) => invoke<void>("finder_start", { fromOriginal: fromOriginal ?? false }),
+  /** Teach the finder on your confirmed photos, in the background (`fromOriginal` = start again from the built-in one; `noEarlyStop` = keep going to the last round even when the score stops improving). */
+  start: (fromOriginal?: boolean, noEarlyStop?: boolean) =>
+    invoke<void>("finder_start", { fromOriginal: fromOriginal ?? false, noEarlyStop: noEarlyStop ?? false }),
   /** Stop the run; nothing is changed. */
   stop: () => invoke<void>("finder_stop"),
   /** The result of the last run has been shown; forget it. */
