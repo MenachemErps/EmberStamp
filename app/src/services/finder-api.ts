@@ -61,6 +61,11 @@ export interface FinderProgress {
   best: number;
   etaSec: number;
   message: string;
+  /** How well the finder you have scores on the tuning photos before any teaching (0 until the script says), and how many tuning photos there are. */
+  baseMap50: number;
+  heldN: number;
+  /** [round, score on the tuning photos after it], for the chart. */
+  history: Array<[number, number]>;
 }
 
 export interface FinderFinished {
