@@ -61,10 +61,14 @@ export interface FinderProgress {
   best: number;
   etaSec: number;
   message: string;
-  /** How well the finder you have scores on the tuning photos before any teaching (0 until the script says), and how many tuning photos there are. */
-  baseMap50: number;
+  /**
+   * How well the finder you have scores on the tuning photos before any teaching, between 0 and 1. null = the script has
+   * not said (yet, or it could not): 0 is a real score and is not the same as not knowing.
+   */
+  baseMap50: number | null;
+  /** How many tuning photos there are (0 until the script has said). */
   heldN: number;
-  /** [round, score on the tuning photos after it], for the chart. */
+  /** [round, score on the tuning photos after it, between 0 and 1], for the chart. */
   history: Array<[number, number]>;
 }
 

@@ -160,7 +160,7 @@ export class FinderCard extends LitElement {
         if (this.progress === null) {
           this.progress = {
             stage: "check", step: 0, steps: 0, map50: 0, best: 0, etaSec: 0, message: "Checking Python and its libraries",
-            baseMap50: 0, heldN: 0, history: [],
+            baseMap50: null, heldN: 0, history: [],
           };
         }
       }
@@ -388,7 +388,8 @@ export class FinderCard extends LitElement {
   private chart(p: FinderProgress) {
     const h = p.history;
     if (h.length < 2) return nothing;
-    const base = p.baseMap50 > 0 ? p.baseMap50 : null;
+    // null = the script did not say; a score of 0 is a real score and is drawn
+    const base: number | null = p.baseMap50;
     const ys = h.map((x) => x[1]);
     const all = base === null ? ys : [...ys, base];
     const lo = Math.max(0, Math.min(...all) - 0.05);
@@ -422,8 +423,8 @@ export class FinderCard extends LitElement {
       <div class="body-medium">${this.stopping ? "Stopping\u2026 nothing will be changed." : p?.message || "Working\u2026"}</div>
       ${p && stage === "train"
         ? html`<div class="body-medium muted">${p.etaSec > 0 ? `${wait(p.etaSec)} left at most - ` : ""}${this.finish ? "it will not stop early." : "it stops sooner if it stops getting better."}</div>
-            ${p.best > 0
-              ? html`<div class="body-medium">${p.baseMap50 > 0 ? `Scores ${pct(p.baseMap50)} on the ${p.heldN} tuning photos to begin with; ` : "Scores "}${pct(p.map50)} now, ${pct(p.best)} at best so far.</div>
+            ${p.history.length > 0
+              ? html`<div class="body-medium">${p.baseMap50 !== null ? `Scores ${pct(p.baseMap50)} on the ${p.heldN} tuning photos to begin with; ` : "Scores "}${pct(p.map50)} now, ${pct(p.best)} at best so far.</div>
                 ${this.chart(p)}
                 <div class="body-small muted">The dashed line is where it started. The tuning photos only pick the best round; the final before and after test uses other photos.</div>`
               : nothing}`
