@@ -1,4 +1,4 @@
-import { LitElement, css, html, nothing } from "lit";
+import { LitElement, css, html, nothing, svg } from "lit";
 import { api, errorText } from "../services/api";
 import { finderApi, finderEvents } from "../services/finder-api";
 import type { FinderFinished, FinderProgress, FinderStatus } from "../services/finder-api";
@@ -146,7 +146,10 @@ export class FinderCard extends LitElement {
       if (this.result === null) {
         if (this.status) this.status = { ...this.status, running: true };
         if (this.progress === null) {
-          this.progress = { stage: "check", step: 0, steps: 0, map50: 0, best: 0, etaSec: 0, message: "Checking Python and its libraries" };
+          this.progress = {
+            stage: "check", step: 0, steps: 0, map50: 0, best: 0, etaSec: 0, message: "Checking Python and its libraries",
+            baseMap50: 0, heldN: 0, history: [],
+          };
         }
       }
     } catch (e) {
@@ -277,6 +280,9 @@ export class FinderCard extends LitElement {
       @keyframes slide { 0% { left: -35%; } 100% { left: 100%; } }
       .good { color: var(--md-sys-color-primary); }
       .bad { color: var(--md-sys-color-error); }
+      .chart { width: 100%; height: 56px; }
+      .chart polyline { fill: none; stroke: var(--md-sys-color-primary); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+      .chart line { stroke: var(--md-sys-color-outline); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
       .opt { display: flex; align-items: center; gap: 16px; }
       .opt .text { flex: 1; min-width: 0; }
       .finder { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--md-sys-color-outline-variant); }
@@ -359,6 +365,26 @@ export class FinderCard extends LitElement {
       </div>`;
   }
 
+  /** The score on the tuning photos after each round, with the score of the finder you started from as a dashed line. */
+  private chart(p: FinderProgress) {
+    const h = p.history;
+    if (h.length < 2) return nothing;
+    const base = p.baseMap50 > 0 ? p.baseMap50 : null;
+    const ys = h.map((x) => x[1]);
+    const all = base === null ? ys : [...ys, base];
+    const lo = Math.max(0, Math.min(...all) - 0.05);
+    const hi = Math.min(1, Math.max(...all) + 0.05);
+    const span = Math.max(hi - lo, 0.02);
+    const maxX = Math.max(p.steps, h[h.length - 1][0], 1);
+    const sy = (v: number) => 38 - ((v - lo) / span) * 36;
+    const pts = h.map((x) => `${((x[0] / maxX) * 100).toFixed(1)},${sy(x[1]).toFixed(1)}`).join(" ");
+    const start = base === null ? nothing : svg`<line x1="0" x2="100" y1=${sy(base).toFixed(1)} y2=${sy(base).toFixed(1)}></line>`;
+    return html`<svg class="chart" viewBox="0 0 100 40" preserveAspectRatio="none" aria-label="How well the finder scores on the tuning photos, round by round">
+      ${start}
+      <polyline points=${pts}></polyline>
+    </svg>`;
+  }
+
   private renderProgress(p: FinderProgress | null) {
     const stage = p?.stage ?? "check";
     const idx = Math.max(0, STAGES.findIndex(([k]) => k === stage));
@@ -376,7 +402,12 @@ export class FinderCard extends LitElement {
       </div>
       <div class="body-medium">${this.stopping ? "Stopping\u2026 nothing will be changed." : p?.message || "Working\u2026"}</div>
       ${p && stage === "train"
-        ? html`<div class="body-medium muted">${p.etaSec > 0 ? `${wait(p.etaSec)} left at most - ` : ""}it stops sooner if it stops getting better.${p.best > 0 ? ` Score on the test photos now ${pct(p.map50)}, best so far ${pct(p.best)}.` : ""}</div>`
+        ? html`<div class="body-medium muted">${p.etaSec > 0 ? `${wait(p.etaSec)} left at most - ` : ""}it stops sooner if it stops getting better.</div>
+            ${p.best > 0
+              ? html`<div class="body-medium">${p.baseMap50 > 0 ? `Scores ${pct(p.baseMap50)} on the ${p.heldN} tuning photos to begin with; ` : "Scores "}${pct(p.map50)} now, ${pct(p.best)} at best so far.</div>
+                ${this.chart(p)}
+                <div class="body-small muted">The dashed line is where it started. The tuning photos only pick the best round; the final before and after test uses other photos.</div>`
+              : nothing}`
         : nothing}
       <div class="r">
         <md-outlined-button ?disabled=${this.stopping} @click=${() => void this.stop()}><md-icon slot="icon">stop</md-icon>Stop</md-outlined-button>
