@@ -12,6 +12,7 @@ the report says which rule it failed, and the program offers "Use it anyway".
     python teach_finder.py "<teaching folder>" --prepare-only      # just build and check the training set
     python teach_finder.py "<teaching folder>" --resume            # carry on a run that was stopped
     python teach_finder.py "<teaching folder>" --base my_finder.pt # start from your own finder instead of Will Pike's
+    python teach_finder.py "<teaching folder>" --no-early-stop     # go on to the last round even when the score stops improving
 
 The app runs this same script (Settings > Teaching > step 3, Teach the stamp finder) and reads its progress lines (--machine).
 
@@ -502,7 +503,9 @@ def teach(base: Path, data_yaml: Path, out: Path, a):
                 model.add_callback("on_fit_epoch_end", epoch_callback)
             model.train(
                 data=str(data_yaml), epochs=a.epochs, imgsz=a.imgsz, batch=b, workers=0,
-                project=str(out), name="train", exist_ok=True, patience=15, seed=0,
+                # patience = rounds in a row without a better tuning score before it stops; with --no-early-stop it is
+                # one more than the number of rounds, so it can never be reached
+                project=str(out), name="train", exist_ok=True, patience=(a.epochs + 1 if a.no_early_stop else 15), seed=0,
                 # optimizer="auto" would pick its own learning rate and ignore lr0; fine-tuning needs a small, known one
                 optimizer="AdamW", lr0=0.0005, lrf=0.1, warmup_epochs=1, close_mosaic=5, mosaic=0.5,
                 # a stamp is never mirrored or tilted on a print, so the picture is not either
@@ -534,6 +537,8 @@ def main():
     ap.add_argument("--all-kinds", action="store_true", help="also use boxes marked loose or check")
     ap.add_argument("--prepare-only", action="store_true", help="build and check the training set, then stop")
     ap.add_argument("--resume", action="store_true", help="carry on the last run from train/weights/last.pt")
+    ap.add_argument("--no-early-stop", action="store_true",
+                    help="go on to the last round even when the tuning score stops improving (the best round is still kept)")
     ap.add_argument("--machine", action="store_true", help="print @@ progress lines for the app")
     a = ap.parse_args()
     MACHINE = a.machine
@@ -603,7 +608,8 @@ def main():
             model.add_callback("on_fit_epoch_end", epoch_callback)
         model.train(resume=True)
     else:
-        print(f"Teaching for up to {a.epochs} rounds (it stops early when it stops getting better). "
+        print(f"Teaching for up to {a.epochs} rounds "
+              f"({'it goes on to the last round' if a.no_early_stop else 'it stops early when it stops getting better'}). "
               f"last.pt is saved after every round, so you can stop with Ctrl+C and use --resume.", flush=True)
         teach(base, data_yaml, out, a)
     best = out / "train" / "weights" / "best.pt"
