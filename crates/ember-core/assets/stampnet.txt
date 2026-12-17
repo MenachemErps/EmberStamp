@@ -1,6 +1,6 @@
 Emberstamp stamp reader (train_stamps.py)
 parameters: 257037   steps: 6000   batch: 64   minutes: 54.5
-started from the model in: C:\Users\menac\Downloads\stampnet_local_training\stampnet\stampnet_out\best.pt   (max learning rate 0.001)
+started from the model in: *   (max learning rate 0.001)
 held-out generated stamps read exactly: 0.667 of 1000
 your stamps: 496 trained on, 126 held out; share of those read exactly right: 0.857
 real share of each batch: 40%
