@@ -44,9 +44,10 @@ pub fn apply(rec: &mut PhotoRecord, settings: &Settings) {
     // rule.)
     //
     // "No brightness measure" is a best reading whose `strength` is exactly 0: the engine gives that to a reading from the
-    // second look (a corner window read like a click, a stamp-sized box slid along a strip) and from the rescue search, which
-    // it never marks ok because you confirm them (README: "A reading from the second look is never marked Read by itself").
-    // A reading found in a window has a glow, so its strength is above 0.
+    // second look (a corner window read like a click, a stamp-sized box slid along a strip), from the rescue search and from a
+    // remembered stamp spot (how well its cuts agreed is not a glow, so `ember_core::spot` leaves it 0). It never marks any of
+    // them ok because you confirm them (README: "A reading from the second look is never marked Read by itself"; the spot
+    // module says the same of a spot). A reading found in a window has a glow, so its strength is above 0.
     let unmeasured = rec.analysis.as_ref().and_then(|a| a.best.as_ref()).map_or(false, |b| b.strength <= 0.0);
     let helped = rec.enhanced.is_some() || rec.hinted || unmeasured;
     let status = if helped && status == ReviewStatus::Ok && source != DateSource::Ai { ReviewStatus::Check } else { status };
@@ -151,8 +152,9 @@ mod tests {
         assert_eq!(without.status, ReviewStatus::Ok);
     }
 
-    /// A reading from the second look or the rescue search has strength 0 (no brightness measure): the engine never marks it ok,
-    /// and an AI that happens to read the same date does not change that. The same reading WITH a glow is accepted as before.
+    /// A reading from the second look, the rescue search or a remembered spot has strength 0 (no brightness measure): the engine
+    /// never marks it ok, and an AI that happens to read the same date does not change that. The same reading WITH a glow is
+    /// accepted as before.
     #[test]
     fn an_ai_that_agrees_does_not_make_a_second_look_date_ok() {
         let s = Settings::default();
