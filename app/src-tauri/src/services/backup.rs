@@ -8,7 +8,11 @@
 //! * The copy goes in a new folder, `RetroDate backup <date>_<time>`, inside the folder the user picked; one that already
 //!   exists is never written into (a second backup in the same second gets `-2`).
 //! * It is built under a temporary name and renamed at the end, so a copy that is interrupted leaves no half-filled folder
-//!   that looks like a backup.
+//!   that looks like a backup. The temporary folder is made by the backup itself (`create_dir` fails when the name is
+//!   already taken), so the only folder it ever deletes is one it made a moment ago: a folder that is already there under
+//!   that name - an earlier copy that was cut short, or anything of the user's that happens to be called that - is never
+//!   deleted or written into, and the backup takes the next free name instead. A leftover `.copying` folder from a backup
+//!   that was cut short stays where it is; it can be deleted by hand.
 //! * The log (`logs`) and the finder's training set (`run`, rebuilt every time it teaches, often hundreds of megabytes) are
 //!   left out.
 //! * A folder INSIDE the data folder is refused (the copy would copy itself for ever).
@@ -22,6 +26,9 @@ use std::path::{Path, PathBuf};
 
 /// Folders that are not kept (at any depth).
 const SKIP: [&str; 2] = ["logs", "run"];
+
+/// How many names are tried before giving up (one backup per name: this is far more than anyone has).
+const MAX_NAMES: u32 = 1000;
 
 /// What was made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,16 +82,28 @@ pub fn back_up(config_dir: &Path, dest_parent: &Path, unix_ms: u64) -> Result<Ba
         return Err("Choose a folder outside RetroDate's own data folder.".to_string());
     }
     let base = format!("RetroDate backup {}", stamp_name(unix_ms));
-    let mut name = base.clone();
-    let mut n = 2u32;
-    while dest_parent.join(&name).exists() {
-        name = format!("{base}-{n}");
+    // Find a name nothing is using, both for the finished folder and for the temporary one it is built in. The temporary
+    // folder is CLAIMED with `create_dir`, which fails when it already exists, so nothing that was there before is ever
+    // touched: whatever is deleted below is a folder this call has just made.
+    let mut n = 1u32;
+    let (target, tmp) = loop {
+        if n > MAX_NAMES {
+            return Err(format!("could not find a free name for the backup in {}", dest_parent.display()));
+        }
+        let name = if n == 1 { base.clone() } else { format!("{base}-{n}") };
         n += 1;
-    }
-    let target = dest_parent.join(&name);
-    let tmp = dest_parent.join(format!("{name}.copying"));
-    // an earlier copy that was cut short is only ever a copy: throw it away and begin again
-    let _ = fs::remove_dir_all(&tmp);
+        let target = dest_parent.join(&name);
+        // `symlink_metadata`, so even a link that points nowhere counts as taken
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        let tmp = dest_parent.join(format!("{name}.copying"));
+        match fs::create_dir(&tmp) {
+            Ok(()) => break (target, tmp),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("could not start the backup in {}: {e}", dest_parent.display())),
+        }
+    };
     let mut files = 0usize;
     if let Err(e) = copy_tree(config_dir, &tmp, &mut files) {
         let _ = fs::remove_dir_all(&tmp);
@@ -172,6 +191,31 @@ mod tests {
         assert_eq!(fs::read_to_string(a.folder.join("settings.json")).unwrap(), "changed by hand", "an existing backup is never written into");
         let c = back_up(&cfg, &out, 951_825_600_000).unwrap();
         assert!(c.folder.file_name().unwrap().to_string_lossy().ends_with("-3"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A folder that is already called like the temporary one (an earlier copy cut short, or something of the user's) is not
+    /// deleted and not written into: the backup is made under the next free name.
+    #[test]
+    fn a_folder_that_is_already_called_like_the_temporary_one_is_never_deleted() {
+        let root = temp("tmpname");
+        let cfg = data(&root);
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let theirs = out.join("RetroDate backup 2000-02-29_12-00-00.copying");
+        fs::create_dir_all(theirs.join("sub")).unwrap();
+        fs::write(theirs.join("sub/keep.txt"), "mine").unwrap();
+
+        let b = back_up(&cfg, &out, 951_825_600_000).unwrap();
+        assert_eq!(fs::read_to_string(theirs.join("sub/keep.txt")).unwrap(), "mine", "what was there is untouched");
+        assert_eq!(fs::read_dir(&theirs).unwrap().count(), 1, "and nothing was copied into it");
+        assert!(b.folder.file_name().unwrap().to_string_lossy().ends_with("-2"), "{:?}", b.folder);
+        assert_eq!(b.files, 4);
+        assert_eq!(fs::read_to_string(b.folder.join("settings.json")).unwrap(), "{}");
+        // the only folders in the destination: theirs, and the finished backup (no temporary folder of ours is left)
+        let names: Vec<String> = fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(names.iter().filter(|n| n.ends_with(".copying")).count(), 1, "{names:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

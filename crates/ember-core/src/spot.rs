@@ -13,7 +13,10 @@
 //! gives nothing convincing, the normal search runs as before (unless the mode is "only my spots").
 //!
 //! A date read this way is shown for you to confirm; it is never marked ok on its own, because a
-//! reader that is wrong the same way on every cut would then be wrong silently.
+//! reader that is wrong the same way on every cut would then be wrong silently. The reading's `strength` (how
+//! brightly the stamp glows) is 0 - a spot reading has no brightness measure, the same signal the second look and the
+//! rescue search give - so the app does not make it ok either when the AI helper reads the same date (see
+//! `services/decide.rs`). How well the cuts agreed is kept in [`SpotHit::agreement`], not in `strength`.
 //!
 //! When the app's log is on ([`crate::diag`]), every step above leaves a plain-language note.
 
@@ -326,7 +329,10 @@ fn summarize(tallies: &[Tally], n: f64, p: &Placed) -> Option<SpotHit> {
         order: Some(first.order.to_string()),
         alternatives: best.dates.iter().skip(1).take(3).map(|d| d.date.format("%Y-%m-%d").to_string()).collect(),
         confidence: (0.5 * (mean + agreement)) as f32,
-        strength: agreement as f32,
+        // No brightness measure: how well the cuts agreed is not how brightly the stamp glows. 0 is the signal the second
+        // look and the rescue search use for "never ok on its own", so an AI that reads the same date cannot make this ok
+        // either (`services/decide.rs`). The agreement is in `SpotHit::agreement`.
+        strength: 0.0,
         corner: Corner::Custom,
         stamp: p.rect,
         rotation: p.rotation,
@@ -753,6 +759,20 @@ mod tests {
         assert_eq!(h.reading.date.as_deref(), Some("2000-03-09"));
         assert!(h.strong && h.agreement > 0.69, "{h:?}");
         assert_eq!(h.reading.stamp, Rect::new(10, 10, 100, 20));
+    }
+
+    /// A spot reading has no brightness measure, however well the cuts agreed: the app treats `strength` 0 as "never ok on its
+    /// own" (an AI that reads the same date does not change that - see `services/decide.rs`). The agreement is still reported.
+    #[test]
+    fn a_spot_reading_has_no_brightness_measure_however_well_the_cuts_agree() {
+        let mut t = Vec::new();
+        for _ in 0..10 {
+            tally(&mut t, &[vote("3 9 '00", 0.9)], 1.0);
+        }
+        let h = summarize(&t, 10.0, &placed()).unwrap();
+        assert!(h.strong && h.agreement > 0.99, "{h:?}");
+        assert_eq!(h.reading.strength, 0.0, "a spot date waits for you even when every cut agreed");
+        assert!(h.reading.confidence > 0.9, "{}", h.reading.confidence);
     }
 
     #[test]

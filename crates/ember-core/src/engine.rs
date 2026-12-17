@@ -47,6 +47,10 @@
 //! Anything less is "check". The log's `verdict` line (Settings > Troubleshooting, Basic) names the rule that failed.
 //! The same sentence is kept for the app whatever the log level ([`diag::set_verdict`], tagged with the reading it is about),
 //! so Review can show it under the stamp without the log being on.
+//!
+//! The sentence is about the reading Review shows as the best. The rules above judge the row that LOOKED best; when a reading
+//! with a real date is then put before it (the row that looked best read as no date, or only as a guess), the sentence is
+//! replaced by one that says so ([`settle`]) - it used to keep saying "no complete date could be read from it" next to a date.
 
 use crate::date_parse;
 use crate::diag;
@@ -664,6 +668,43 @@ fn verdict_for(status: Status, why: &Option<String>, best: &Option<Reading>) -> 
     Some((sentence, diag::reading_key(&b.text, b.stamp)))
 }
 
+/// What a "check" says when the best reading Review shows is not the row the rules judged: that row (the one that looked best)
+/// could not be read as a date, and this date comes from a weaker reading.
+const PROMOTED_WHY: &str =
+    "the row that looked clearest on the photo could not be read as a date; this date comes from a weaker reading, so it needs a look";
+
+/// The reason for the reading that is now the best. `judged` is the reading the rules were applied to (the one that ranked
+/// first); `best` is what is shown. When they are the same reading the reason stands. When a reading with a date has been put
+/// before the judged one, the reason was about something else, so it is replaced by [`PROMOTED_WHY`]. An "ok" has no reason,
+/// and cannot come from this: a judged reading with a date that is ok is sure of it, so it is not dropped or passed.
+fn why_for_best(judged: Option<&Reading>, best: Option<&Reading>, status: Status, why: Option<String>) -> Option<String> {
+    if status != Status::Check {
+        return why;
+    }
+    match (judged, best) {
+        (Some(j), Some(b)) if diag::reading_key(&j.text, j.stamp) != diag::reading_key(&b.text, b.stamp) => Some(PROMOTED_WHY.to_string()),
+        _ => why,
+    }
+}
+
+/// What happens to the ranked candidates before they are shown: a date the reader is nearly blind to is not offered, a reading
+/// with a real date comes before one without, and the status and reason are put right for the reading that ends up best.
+/// Returns the best reading, the candidates in the order shown, the status and the reason. The status is not made better here:
+/// when the row that ranked first had no date, the status was already "check", and a date promoted past it stays "check".
+fn settle(
+    judged: Option<Reading>,
+    mut candidates: Vec<Reading>,
+    status: Status,
+    why: Option<String>,
+) -> (Option<Reading>, Vec<Reading>, Status, Option<String>) {
+    drop_guessed_dates(&mut candidates);
+    candidates.sort_by_key(|r| r.date.is_none());
+    let best = candidates.first().cloned();
+    let status = if status == Status::Ok && best.as_ref().map_or(true, |b| b.date.is_none()) { Status::Check } else { status };
+    let why = why_for_best(judged.as_ref(), best.as_ref(), status, why);
+    (best, candidates, status, why)
+}
+
 /// Analyse a decoded scan.
 pub fn analyze_image(img: &RgbImage, opts: &EngineOptions) -> Analysis {
     let start = Instant::now();
@@ -793,16 +834,10 @@ pub fn analyze_image(img: &RgbImage, opts: &EngineOptions) -> Analysis {
         }
     }
 
-    let (_, mut candidates, status, why) = finish_why(scored, opts, state, stampnet::available());
-    // A guess is not offered as a date, and a reading with a real date comes before one without.
-    drop_guessed_dates(&mut candidates);
-    candidates.sort_by_key(|r| r.date.is_none());
-    let best = candidates.first().cloned();
-    let status = if status == Status::Ok && best.as_ref().map_or(true, |b| b.date.is_none()) {
-        Status::Check
-    } else {
-        status
-    };
+    let (judged, candidates, status, why) = finish_why(scored, opts, state, stampnet::available());
+    // A guess is not offered as a date, a reading with a real date comes before one without, and the reason is put right for
+    // the reading that ends up best.
+    let (best, candidates, status, why) = settle(judged, candidates, status, why);
     // The same reason, for the app to show in Review (kept whatever the log level; cleared for a photo that is ok).
     diag::set_verdict(verdict_for(status, &why, &best));
     // The one line that says why a photo is where it is.
@@ -1190,5 +1225,65 @@ mod tests {
         assert!(verdict_for(Status::Ok, &None, &Some(r)).is_none());
         assert!(verdict_for(Status::NoStamp, &None, &None).is_none());
         assert!(verdict_for(Status::Check, &Some("x".to_string()), &None).is_none());
+    }
+
+    /// A row that LOOKS best (it glows, and reads as nothing) is judged first; a faint row that does read as a date is then put
+    /// before it. The reason must not stay "no complete date could be read from it" next to that date: it is replaced by one that
+    /// is about the reading Review shows, and the photo still waits for a look.
+    #[test]
+    fn a_reason_is_never_kept_for_a_reading_that_stopped_being_the_best() {
+        let opts = EngineOptions::default();
+        // a strong-looking row that reads as nothing (quality about 0) ...
+        let mut blind = scored(reading(None, 1.0), 0.0);
+        blind.penalty = 9;
+        blind.mass = 1.0;
+        blind.reading.text = "8 8 8".into();
+        blind.reading.stamp = Rect::new(10, 10, 100, 20);
+        // ... and a faint row whose date is just sure enough to be kept (confidence exactly at the cut-off: quality -0.015)
+        let mut faint = scored(reading(Some("1998-07-15"), MIN_FILL), 0.0);
+        faint.penalty = 2;
+        faint.mass = 0.0;
+        faint.reading.stamp = Rect::new(300, 10, 100, 20);
+        let (judged, candidates, status, why) = finish_why(vec![faint, blind], &opts, FinderState::Unavailable, true);
+        // the rules were applied to the row that looked best: it has no date
+        assert_eq!(judged.as_ref().map(|j| j.text.as_str()), Some("8 8 8"));
+        assert_eq!(status, Status::Check);
+        assert!(why.as_deref().map_or(false, |w| w.contains("no complete date")), "{why:?}");
+
+        let (best, shown, status, why) = settle(judged, candidates, status, why);
+        let best = best.expect("a best reading");
+        assert_eq!(best.date.as_deref(), Some("1998-07-15"), "a reading with a date is shown first");
+        assert_eq!(shown.len(), 2);
+        assert_eq!(status, Status::Check, "a promoted date still waits for a look");
+        let why = why.expect("a reason");
+        assert!(!why.contains("no complete date"), "{why}");
+        assert_eq!(why, PROMOTED_WHY);
+        // and what Review is told is tagged with the reading that is shown
+        let v = verdict_for(status, &Some(why.clone()), &Some(best.clone())).expect("a verdict");
+        assert_eq!((v.0.as_str(), v.1), (PROMOTED_WHY, diag::reading_key(&best.text, best.stamp)));
+    }
+
+    /// The reason is only replaced when the best reading is a different one from the one judged.
+    #[test]
+    fn a_reason_about_the_reading_that_is_still_best_is_kept() {
+        let judged = reading(Some("1998-07-15"), 0.4);
+        let why = Some("the reader is only 40% sure of it (60% is needed to skip review)".to_string());
+        // the same reading: the reason stands
+        assert_eq!(why_for_best(Some(&judged), Some(&judged), Status::Check, why.clone()), why);
+        // no reason, and the same reading: still none
+        assert_eq!(why_for_best(Some(&judged), Some(&judged), Status::Check, None), None);
+        // ok and no stamp are left as they are, whatever the readings are
+        let mut other = reading(Some("1998-07-16"), 0.9);
+        other.stamp = Rect::new(300, 10, 100, 20);
+        assert_eq!(why_for_best(Some(&judged), Some(&other), Status::Ok, None), None);
+        assert_eq!(why_for_best(None, None, Status::NoStamp, None), None);
+        // a different reading is best, so the old reason is replaced
+        assert_eq!(why_for_best(Some(&judged), Some(&other), Status::Check, why).as_deref(), Some(PROMOTED_WHY));
+
+        // an ordinary photo goes through settle as it did: a confident date stays best, ok, with no reason
+        let opts = EngineOptions::default();
+        let (judged, candidates, status, why) = finish_why(vec![scored(reading(Some("1998-07-15"), 0.9), 0.0)], &opts, FinderState::Unavailable, true);
+        let (best, _, status, why) = settle(judged, candidates, status, why);
+        assert_eq!((best.and_then(|b| b.date), status, why), (Some("1998-07-15".to_string()), Status::Ok, None));
     }
 }
