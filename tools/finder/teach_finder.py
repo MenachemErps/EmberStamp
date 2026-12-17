@@ -606,6 +606,10 @@ def main():
         model = YOLO(str(last))
         if MACHINE:
             model.add_callback("on_fit_epoch_end", epoch_callback)
+        if a.no_early_stop:
+            # a resumed run takes its settings, patience included, from the checkpoint, so the patience given to
+            # train() below would be ignored: switch the early stop off on the trainer itself when it starts
+            model.add_callback("on_train_start", no_early_stop_callback)
         model.train(resume=True)
     else:
         print(f"Teaching for up to {a.epochs} rounds "
@@ -658,6 +662,19 @@ def main():
         "better": bool(better), "reasons": reasons, "onnx": wrote, "exportError": export_error, "base": str(base),
         "minutes": round((time.time() - started) / 60, 1), "message": verdict,
     }, indent=2), encoding="utf-8")
+
+
+def no_early_stop_callback(trainer):
+    """Called by ultralytics when training starts, on a resumed run with --no-early-stop: make the trainer's early stop
+    wait forever. Never raises (a message says so when this version of ultralytics does not look the way it expects)."""
+    try:
+        stopper = getattr(trainer, "stopper", None)
+        if stopper is None:
+            raise AttributeError("no stopper on the trainer")
+        stopper.patience = float("inf")
+        print("Early stopping is switched off for this resumed run.", flush=True)
+    except Exception as e:
+        print(f"could not switch off early stopping on this ultralytics version ({e!r}); the run may still stop early", flush=True)
 
 
 _epoch_started = [None]
