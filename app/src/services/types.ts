@@ -253,6 +253,8 @@ export interface TeachProgress {
   /** [step, share of the test stamps read right] at each test. */
   history: Array<[number, number]>;
   message: string;
+  /** This run was started to go on to its last step even when the test stamps stop improving: the choice it was STARTED with, sent with every update. */
+  noEarlyStop: boolean;
 }
 
 export interface TeachFinished {
