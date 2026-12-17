@@ -47,7 +47,7 @@ export interface AiReading {
 
 export type DateSource = "none" | "stamp" | "ai" | "stamp_ai" | "manual";
 export type ReviewStatus = "pending" | "ok" | "check" | "no_stamp" | "confirmed" | "skipped" | "error";
-/** Who decided which way up the photo goes. */
+/** Who decided which way up the photo goes. ("stamp" is an old value: the date stamp no longer turns a photo.) */
 export type RotationSource = "none" | "manual" | "stamp" | "ai";
 
 export interface PhotoRecord {
@@ -148,7 +148,7 @@ export interface AiSettings {
   /** Photos sent to the AI together in one request while a folder is read (1-30). */
   batchSize: number;
   trustAi: boolean;
-  /** Auto-rotate may show the AI a small copy of the WHOLE photo (the only feature that does). */
+  /** Auto-rotate may show the AI a small copy of the WHOLE photo (the only feature that does). Without it auto-rotate does nothing. */
   rotateWithAi: boolean;
 }
 
@@ -286,15 +286,20 @@ export interface StampViews { stamp: CropView | null; corners: CropView[] }
 export interface ScanProgress { done: number; total: number; aiCalls: number }
 export interface ScanFinished { done: number; total: number; cancelled: boolean }
 
-/** What "auto-rotate all" did. */
+/** What "auto-rotate all" did. The date stamp plays no part in it: only the AI looking at the picture turns a photo. */
 export interface RotateSummary {
+  /** Photos whose turn changed. */
   changed: number;
-  byAi: number;
-  byStamp: number;
+  /** Photos the AI was sure about that were already the right way up. */
   alreadyRight: number;
-  noStamp: number;
+  /** Photos the AI was not sure about: left as they were. */
+  unsure: number;
+  /** Photos the AI could not be asked about, or answered nonsense for: left as they were. */
   aiFailed: number;
-  aiOverruled: number;
+  /** Photos not asked because the AI call limit was reached: left as they were. */
+  notAsked: number;
+  /** The first thing that went wrong with the AI, if anything did. */
+  firstError: string | null;
 }
 
 export interface ExportResult { source: string; target: string | null; exifWritten: boolean; note: string | null; error: string | null }
