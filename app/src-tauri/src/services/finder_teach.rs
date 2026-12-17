@@ -499,11 +499,13 @@ pub struct Progress {
     pub best: f32,
     pub eta_sec: u32,
     pub message: String,
-    /// How well the finder you have scores on the TUNING photos (mAP at 0.5) before any teaching - the dashed line of
-    /// the chart - and how many tuning photos there are. 0 and 0 until the script has said (it does so only when it can).
-    pub base_map50: f32,
+    /// How well the finder you have scores on the TUNING photos (mAP at 0.5, between 0 and 1) before any teaching - the
+    /// dashed line of the chart. `None` = the script has not said (yet, or it could not): a score of 0 is a real score and
+    /// is not the same as not knowing, so it is `Some(0.0)`.
+    pub base_map50: Option<f32>,
+    /// How many tuning photos there are (0 until the script has said).
     pub held_n: usize,
-    /// (round, score on the tuning photos after it), for the chart.
+    /// (round, score on the tuning photos after it, between 0 and 1), for the chart.
     pub history: Vec<(usize, f32)>,
 }
 
@@ -766,10 +768,11 @@ fn parse_base(text: &str) -> Option<(f32, usize)> {
     Some((score, n))
 }
 
-/// A score from the script as a number the window can draw: one that is not a number (or is infinite) counts as 0.
-fn finite_or_zero(v: f32) -> f32 {
+/// A score from the script as a number the window can draw on its 0-1 scale: one that is not a number (or is infinite)
+/// counts as 0, and one outside 0-1 is brought to the nearest end.
+fn unit_score(v: f32) -> f32 {
     if v.is_finite() {
-        v
+        v.clamp(0.0, 1.0)
     } else {
         0.0
     }
@@ -898,7 +901,7 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool, no_early_st
     // what Python tells us, line by line
     let mut stage = "prepare".to_string();
     let mut best = 0.0f32;
-    let mut base_map50 = 0.0f32;
+    let mut base_map50: Option<f32> = None;
     let mut held_n = 0usize;
     let mut history: Vec<(usize, f32)> = Vec::new();
     let mut first_epoch: Option<Instant> = None;
@@ -945,7 +948,7 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool, no_early_st
                     if parts.len() == 3 {
                         let step: usize = parts[0].parse().unwrap_or(0);
                         let steps: usize = parts[1].parse().unwrap_or(0);
-                        let map50: f32 = finite_or_zero(parts[2].parse().unwrap_or(0.0));
+                        let map50: f32 = unit_score(parts[2].parse().unwrap_or(0.0));
                         best = best.max(map50);
                         history.retain(|h| h.0 < step);
                         history.push((step, map50));
@@ -972,7 +975,7 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, from_original: bool, no_early_st
                 }
                 "BASE" => {
                     if let Some((s, n)) = parse_base(text) {
-                        base_map50 = s;
+                        base_map50 = Some(s);
                         held_n = n;
                     }
                 }
@@ -1210,29 +1213,51 @@ mod tests {
     fn the_score_of_the_finder_you_have_is_read_from_the_script_line() {
         assert_eq!(marker("@@BASE 0.5000 23"), Some(("BASE", "0.5000 23")));
         assert_eq!(parse_base("0.5000 23"), Some((0.5, 23)));
+        // a starting score of exactly 0 is a real score
+        assert_eq!(parse_base("0.0000 23"), Some((0.0, 23)));
         assert_eq!(parse_base("0.5"), None, "the number of photos is missing");
         assert_eq!(parse_base("nan 3"), None);
         assert_eq!(parse_base("1.5 3"), None, "a score is between 0 and 1");
+        assert_eq!(parse_base("-0.1 3"), None, "a score is between 0 and 1");
         assert_eq!(parse_base("x y"), None);
     }
 
     #[test]
     fn the_chart_numbers_go_to_the_window_as_pairs() {
-        let p = Progress { history: vec![(1, 0.5), (2, 0.75)], base_map50: 0.25, held_n: 7, ..Default::default() };
+        let p = Progress { history: vec![(1, 0.5), (2, 0.75)], base_map50: Some(0.25), held_n: 7, ..Default::default() };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["history"], serde_json::json!([[1, 0.5], [2, 0.75]]));
         assert_eq!(v["baseMap50"], serde_json::json!(0.25));
         assert_eq!(v["heldN"], serde_json::json!(7));
     }
 
+    /// A starting score the script has not given is `null`, and a starting score of 0 is the number 0: the window tells
+    /// them apart, so a real 0 is not hidden as if it were unknown.
     #[test]
-    fn a_score_that_is_not_a_number_is_drawn_as_zero() {
-        assert_eq!(finite_or_zero(0.5), 0.5);
-        assert_eq!(finite_or_zero(f32::NAN), 0.0);
-        assert_eq!(finite_or_zero(f32::INFINITY), 0.0);
-        assert_eq!(finite_or_zero(f32::NEG_INFINITY), 0.0);
-        // Rust's parser accepts the text "nan", which is how one could arrive here from the script's output
+    fn a_starting_score_of_zero_is_sent_as_zero_and_an_unknown_one_as_null() {
+        let unknown = serde_json::to_value(Progress::default()).unwrap();
+        assert_eq!(unknown["baseMap50"], serde_json::Value::Null);
+        let zero = serde_json::to_value(Progress { base_map50: Some(0.0), ..Default::default() }).unwrap();
+        assert!(zero["baseMap50"].is_number(), "{}", zero["baseMap50"]);
+        assert_eq!(zero["baseMap50"].as_f64(), Some(0.0));
+    }
+
+    /// A round's score is drawn on a 0-1 scale, so one outside it (a damaged line from the script) is brought to the
+    /// nearest end and one that is not a number counts as 0.
+    #[test]
+    fn a_round_score_is_kept_between_zero_and_one() {
+        assert_eq!(unit_score(0.5), 0.5);
+        assert_eq!(unit_score(0.0), 0.0);
+        assert_eq!(unit_score(1.0), 1.0);
+        assert_eq!(unit_score(-0.2), 0.0);
+        assert_eq!(unit_score(1.7), 1.0);
+        assert_eq!(unit_score(f32::NAN), 0.0);
+        assert_eq!(unit_score(f32::INFINITY), 0.0);
+        assert_eq!(unit_score(f32::NEG_INFINITY), 0.0);
+        // Rust's parser accepts the text "nan" and "inf", which is how one could arrive here from the script's output
         assert!("nan".parse::<f32>().is_ok());
+        assert!("inf".parse::<f32>().is_ok());
+        assert_eq!(unit_score("250".parse::<f32>().unwrap()), 1.0);
     }
 
     #[test]
@@ -1291,8 +1316,9 @@ mod tests {
         // the run says WHICH rule a finder failed, and exports the finder whether or not it was clearly better
         assert!(SCRIPT.contains("def judge("));
         assert!(SCRIPT.contains("\"reasons\": reasons"));
-        // the window can ask the script to go on to the last round
+        // the window can ask the script to go on to the last round, also when it carries on a stopped run
         assert!(SCRIPT.contains("--no-early-stop"));
+        assert!(SCRIPT.contains("def no_early_stop_callback("));
         // built from parts: the push tooling rewrites literal web addresses
         let slashes = format!(":{}", "//");
         assert!(!SCRIPT.contains(&slashes), "no literal web addresses in the script");
