@@ -10,6 +10,17 @@ import type {
   TeachStatus, TrainingInfo, TrainingSaveAll,
 } from "./types";
 
+/**
+ * The file of the photo the window shows under number `id`, or null when it does not know. The app knows photos by number,
+ * and reading a folder again replaces the whole list, so a change made a moment before (a date typed, a confirm, a turn)
+ * could land on whatever other photo has that number by then. These calls send the file with the number, and the app only
+ * makes the change if the number is still that file. The store sets this when it is made (it holds the list the window shows).
+ */
+let photoPath: (id: number) => string | null = () => null;
+export function setPhotoPathResolver(resolve: (id: number) => string | null): void {
+  photoPath = resolve;
+}
+
 export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
@@ -68,13 +79,17 @@ export const api = {
   /** Read a brightened copy of the stamp box (the box you give, else the current best box). Always waits for a check. */
   readEnhanced: (id: number, rect?: Rect) => invoke<PhotoRecord>("read_enhanced", { id, rect: rect ?? null }),
   aiRead: (id: number) => invoke<PhotoRecord>("ai_read", { id }),
-  setDate: (id: number, date: string | null) => invoke<PhotoRecord>("set_date", { id, date }),
-  confirm: (id: number) => invoke<PhotoRecord>("confirm", { id }),
+  /** Type a date (null = leave the photo undated). Only applied if photo `id` is still the file the window shows. */
+  setDate: (id: number, date: string | null) => invoke<PhotoRecord>("set_date", { id, date, expectedPath: photoPath(id) }),
+  /** Accept the date as shown. Only applied if photo `id` is still the file the window shows. */
+  confirm: (id: number) => invoke<PhotoRecord>("confirm", { id, expectedPath: photoPath(id) }),
   /** Confirm every photo whose date two or more neighbours back up; returns how many. */
   confirmAgreeing: () => invoke<number>("confirm_agreeing"),
   /** Read the unsure photos again with their confident neighbours' dates; returns how many improved. */
   rereadWithNeighbors: () => invoke<number>("reread_with_neighbors"),
-  setRotation: (id: number, rotation: number) => invoke<PhotoRecord>("set_rotation", { id, rotation }),
+  /** Turn a photo by hand. Only applied if photo `id` is still the file the window shows. */
+  setRotation: (id: number, rotation: number) =>
+    invoke<PhotoRecord>("set_rotation", { id, rotation, expectedPath: photoPath(id) }),
   /** Smart auto-rotate one photo. `useAi` defaults to "if an AI key is set and the setting allows". */
   autoRotate: (id: number, useAi?: boolean) => invoke<PhotoRecord>("auto_rotate", { id, useAi: useAi ?? null }),
   /** Auto-rotate every photo you have not turned yourself; says how each was decided. */
