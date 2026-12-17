@@ -430,8 +430,9 @@ pub fn export_reader(app: &AppHandle, id: Option<String>, folder: &str) -> Resul
 // ------------------------------------------------------------------------------------------ the run
 
 /// Start a teaching run in the background. Progress arrives as `teach-progress` events, the end as
-/// `teach-finished`.
-pub fn start(app: &AppHandle, thorough: bool) -> Result<(), String> {
+/// `teach-finished`. `thorough` = the longer run; `finish` = do not stop early when the test stamps stop improving
+/// (the best reader found at any test is still the one kept).
+pub fn start(app: &AppHandle, thorough: bool, finish: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("A teaching run is already going.".to_string());
@@ -454,7 +455,7 @@ pub fn start(app: &AppHandle, thorough: bool) -> Result<(), String> {
     CANCEL.store(false, Ordering::SeqCst);
     let app2 = app.clone();
     std::thread::spawn(move || {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&app2, dirs, thorough, total_now)));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&app2, dirs, thorough, finish, total_now)));
         let fin = match res {
             Ok(f) => f,
             Err(_) => fail("Teaching stopped unexpectedly. Nothing was changed."),
@@ -466,7 +467,17 @@ pub fn start(app: &AppHandle, thorough: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, thorough: bool, total_now: usize) -> Finished {
+/// The settings of a run. `finish` only turns off stopping early (no limit on tests in a row without progress); the
+/// length, the learning rates and the rest stay what `thorough` says.
+fn config_for(thorough: bool, finish: bool, threads: usize) -> train::Config {
+    let mut cfg = if thorough { train::Config::thorough(threads) } else { train::Config::quick(threads) };
+    if finish {
+        cfg.patience = usize::MAX;
+    }
+    cfg
+}
+
+fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, thorough: bool, finish: bool, total_now: usize) -> Finished {
     let state = app.state::<AppState>();
     let root = learn_root(&state);
     let say = |p: Progress| {
@@ -504,16 +515,17 @@ fn run_job(app: &AppHandle, dirs: Vec<PathBuf>, thorough: bool, total_now: usize
     let settings = state.settings();
     let opts = settings.engine.clone();
     let threads = train::default_threads();
-    let cfg = if thorough { train::Config::thorough(threads) } else { train::Config::quick(threads) };
+    let cfg = config_for(thorough, finish, threads);
     logger::write(
         1,
         &format!(
-            "teaching: {} stamps to practise on, {} kept aside to test with, {} left out; starting from {}; {} threads",
+            "teaching: {} stamps to practise on, {} kept aside to test with, {} left out; starting from {}; {} threads{}",
             ds.train.len(),
             held_n,
             ds.skipped.len(),
             active.as_deref().unwrap_or("the built-in reader"),
-            threads
+            threads,
+            if finish { "; not stopping early" } else { "" }
         ),
     );
     if logger::enabled(1) && !ds.skipped.is_empty() {
@@ -676,4 +688,26 @@ pub fn reread_unsure(app: &AppHandle) -> Result<usize, String> {
     // neighbouring photos may help the ones that are still unsure, and the notes need refreshing
     consensus::after_scan(app);
     Ok(changed.load(Ordering::SeqCst))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finishing_the_training_turns_off_stopping_early_and_nothing_else() {
+        let usual = config_for(true, false, 3);
+        let finish = config_for(true, true, 3);
+        assert_eq!(usual.patience, 8);
+        assert_eq!(finish.patience, usize::MAX);
+        assert_eq!(finish.max_steps, usual.max_steps);
+        assert_eq!(finish.eval_every, usual.eval_every);
+        assert_eq!(finish.frozen, usual.frozen);
+        assert_eq!(finish.threads, usual.threads);
+        assert_eq!(finish.lrs, usual.lrs);
+        // the same holds for the short run
+        assert_eq!(config_for(false, false, 1).patience, 4);
+        assert_eq!(config_for(false, true, 1).patience, usize::MAX);
+        assert_eq!(config_for(false, true, 1).max_steps, 1200);
+    }
 }
