@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Readings kept per photo. Each box you draw adds one; without a cap, marking the same photo over and
@@ -711,13 +712,14 @@ pub fn set_rotation(app: AppHandle, id: usize, rotation: i32) -> Result<PhotoRec
 }
 
 /// Auto-rotate may ask the AI (which sees a small copy of the whole photo) only when a key is set AND
-/// "let auto-rotate send whole photos to the AI" is on.
+/// "let auto-rotate send whole photos to the AI" is on. Without the AI there is no auto-rotate at all: the date stamp
+/// cannot tell which way up a photo is (see `ai/orient.rs`).
 fn rotate_ai_allowed(settings: &Settings) -> bool {
     settings.ai.rotate_with_ai && settings.ai.key().is_some()
 }
 
-/// Work out which way up this photo goes. `use_ai` defaults to "if an AI key is set and the setting allows".
-/// The AI's answer is put together with the date stamp (see `orient::reconcile`). A turn you make yourself WHILE
+/// Work out which way up this photo goes, by asking the AI to look at the picture. Only a SURE answer turns the photo; with no
+/// AI available, or an unsure one, the photo is left exactly as it is and the error says why. A turn you make yourself WHILE
 /// this is being worked out is kept.
 #[tauri::command]
 pub async fn auto_rotate(app: AppHandle, id: usize, use_ai: Option<bool>) -> Result<PhotoRecord, String> {
@@ -727,42 +729,46 @@ pub async fn auto_rotate(app: AppHandle, id: usize, use_ai: Option<bool>) -> Res
         let rec = state.record(id)?;
         let img = state.image(id)?;
         let use_ai = use_ai.unwrap_or_else(|| rotate_ai_allowed(&settings));
-        let d = orient::decide(&rec, &img, use_ai.then_some(&settings.ai))?;
-        logger::note(1, || format!("auto-rotate photo #{id}: turn {} by {:?} ({:?})", d.rotation, d.by, d.why));
+        if !use_ai {
+            return Err(orient::NEEDS_AI.to_string());
+        }
+        let Some(turn) = orient::decide(&img, &settings.ai)? else {
+            logger::note(1, || format!("auto-rotate photo #{id}: the AI was not sure, left as it is"));
+            return Err(orient::UNSURE.to_string());
+        };
+        logger::note(1, || format!("auto-rotate photo #{id}: the AI says turn {turn} (it was {})", rec.rotation));
         state.update_record_if(id, &rec.path, |r| {
             if r.rotation_by == RotationSource::Manual && rec.rotation_by != RotationSource::Manual {
                 return;
             }
-            r.rotation = d.rotation;
-            r.rotation_by = d.by;
+            r.rotation = turn;
+            r.rotation_by = RotationSource::Ai;
         })
     })
     .await
 }
 
-/// What "auto-rotate all" did, so the window can say it truthfully.
+/// What "auto-rotate all" did, so the window can say it truthfully. The date stamp plays no part: only the AI turns a photo.
 #[derive(Serialize, Default, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct RotateSummary {
     /// Photos whose turn changed.
     pub changed: usize,
-    /// Photos decided by the AI (turned or already right).
-    pub by_ai: usize,
-    /// Photos decided by the date stamp alone - right only if the camera was held level.
-    pub by_stamp: usize,
-    /// Photos already turned the way it was decided.
+    /// Photos the AI was sure about that were already the right way up.
     pub already_right: usize,
-    /// Photos with nothing to go by (no stamp read, and no usable AI answer).
-    pub no_stamp: usize,
-    /// Photos where the AI could not be asked or gave nonsense (the stamp was used).
+    /// Photos the AI was not sure about: left as they were.
+    pub unsure: usize,
+    /// Photos the AI could not be asked about, or answered nonsense for: left as they were.
     pub ai_failed: usize,
-    /// AI answers a half turn from the stamp, ignored (the stamp was used).
-    pub ai_overruled: usize,
+    /// Photos not asked because the AI call limit for this run was reached: left as they were.
+    pub not_asked: usize,
+    /// The first thing that went wrong with the AI, if anything did (so a missing key or a rate limit is visible).
+    pub first_error: Option<String>,
 }
 
-/// Auto-rotate every photo you have not turned yourself. Each updated photo is also sent as a `scan-item`
-/// event. AI calls stop at the AI call limit (then the stamp decides). Each answer is only written to the photo it
-/// was worked out for, even if a new folder was read in the meantime.
+/// Auto-rotate every photo you have not turned yourself, by asking the AI to look at each one. Each turned photo is also sent
+/// as a `scan-item` event. AI calls stop at the AI call limit (the rest are left as they were). Each answer is only written to
+/// the photo it was worked out for, even if a new folder was read in the meantime. Without the AI it does nothing and says why.
 #[tauri::command]
 pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<RotateSummary, String> {
     blocking(move || {
@@ -772,6 +778,9 @@ pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<Rot
         }
         let settings = state.settings();
         let use_ai = use_ai.unwrap_or_else(|| rotate_ai_allowed(&settings));
+        if !use_ai {
+            return Err(orient::NEEDS_AI.to_string());
+        }
         let ids: Vec<usize> = state
             .records
             .lock()
@@ -783,73 +792,71 @@ pub async fn auto_rotate_all(app: AppHandle, use_ai: Option<bool>) -> Result<Rot
         let limit = settings.ai.max_calls;
         let calls = AtomicU32::new(0);
         let changed = AtomicUsize::new(0);
-        let by_ai = AtomicUsize::new(0);
-        let by_stamp = AtomicUsize::new(0);
         let already_right = AtomicUsize::new(0);
-        let no_stamp = AtomicUsize::new(0);
+        let unsure = AtomicUsize::new(0);
         let ai_failed = AtomicUsize::new(0);
-        let ai_overruled = AtomicUsize::new(0);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(if use_ai { 4 } else { 2 })
-            .build()
-            .map_err(|e| e.to_string())?;
+        let not_asked = AtomicUsize::new(0);
+        let first_error: Mutex<Option<String>> = Mutex::new(None);
+        let note_error = |e: String| {
+            let mut g = first_error.lock().unwrap_or_else(|p| p.into_inner());
+            if g.is_none() {
+                *g = Some(e.chars().take(200).collect());
+            }
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|e| e.to_string())?;
         pool.install(|| {
             ids.par_iter().for_each(|&id| {
                 let Ok(rec) = state.record(id) else { return };
-                let ai_ok = use_ai && (limit == 0 || calls.fetch_add(1, Ordering::SeqCst) < limit);
-                let decided = if ai_ok {
-                    match ember_core::load_rgb(Path::new(&rec.path)) {
-                        Ok(img) => orient::decide(&rec, &img, Some(&settings.ai)),
-                        Err(_) => orient::decide_stamp_only(&rec),
-                    }
-                } else {
-                    orient::decide_stamp_only(&rec)
-                };
-                let Ok(d) = decided else {
-                    no_stamp.fetch_add(1, Ordering::SeqCst);
+                if !(limit == 0 || calls.fetch_add(1, Ordering::SeqCst) < limit) {
+                    not_asked.fetch_add(1, Ordering::SeqCst);
                     return;
-                };
-                match d.why {
-                    orient::Why::AiFailed => {
+                }
+                let img = match ember_core::load_rgb(Path::new(&rec.path)) {
+                    Ok(i) => i,
+                    Err(e) => {
                         ai_failed.fetch_add(1, Ordering::SeqCst);
+                        note_error(format!("could not open {}: {e}", rec.name));
+                        return;
                     }
-                    orient::Why::AiOverruled => {
-                        ai_overruled.fetch_add(1, Ordering::SeqCst);
+                };
+                match orient::decide(&img, &settings.ai) {
+                    Err(e) => {
+                        logger::write(1, &format!("auto-rotate photo #{id}: the AI could not answer ({e}); left as it is"));
+                        ai_failed.fetch_add(1, Ordering::SeqCst);
+                        note_error(e);
                     }
-                    _ => {}
-                }
-                if d.by == RotationSource::Ai {
-                    by_ai.fetch_add(1, Ordering::SeqCst);
-                } else {
-                    by_stamp.fetch_add(1, Ordering::SeqCst);
-                }
-                let turned = d.rotation != rec.rotation;
-                if turned {
-                    changed.fetch_add(1, Ordering::SeqCst);
-                } else {
-                    already_right.fetch_add(1, Ordering::SeqCst);
-                }
-                let updated = state.update_record_if(id, &rec.path, |r| {
-                    if r.rotation_by != RotationSource::Manual {
-                        r.rotation = d.rotation;
-                        r.rotation_by = d.by;
+                    Ok(None) => {
+                        unsure.fetch_add(1, Ordering::SeqCst);
                     }
-                });
-                if turned {
-                    if let Ok(rec) = updated {
-                        let _ = app.emit("scan-item", &rec);
+                    Ok(Some(turn)) => {
+                        let turned = turn != rec.rotation;
+                        if turned {
+                            changed.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            already_right.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let updated = state.update_record_if(id, &rec.path, |r| {
+                            if r.rotation_by != RotationSource::Manual {
+                                r.rotation = turn;
+                                r.rotation_by = RotationSource::Ai;
+                            }
+                        });
+                        if turned {
+                            if let Ok(rec) = updated {
+                                let _ = app.emit("scan-item", &rec);
+                            }
+                        }
                     }
                 }
             })
         });
         let summary = RotateSummary {
             changed: changed.load(Ordering::SeqCst),
-            by_ai: by_ai.load(Ordering::SeqCst),
-            by_stamp: by_stamp.load(Ordering::SeqCst),
             already_right: already_right.load(Ordering::SeqCst),
-            no_stamp: no_stamp.load(Ordering::SeqCst),
+            unsure: unsure.load(Ordering::SeqCst),
             ai_failed: ai_failed.load(Ordering::SeqCst),
-            ai_overruled: ai_overruled.load(Ordering::SeqCst),
+            not_asked: not_asked.load(Ordering::SeqCst),
+            first_error: first_error.into_inner().unwrap_or_else(|p| p.into_inner()),
         };
         logger::write(1, &format!("auto-rotate all: {summary:?}"));
         Ok(summary)

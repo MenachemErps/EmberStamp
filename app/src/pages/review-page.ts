@@ -308,35 +308,33 @@ export class ReviewPage extends LitElement {
     if (sel) void this.act("Turning", () => api.setRotation(sel.id, sel.rotation + by));
   }
 
+  /** Ask the AI to look at the picture and turn it the right way up. The date stamp cannot say which way up a photo is (cameras
+   *  are held every way), so without the AI there is no auto-rotate; the app's message says so and the photo is left as it is. */
   private autoRotate() {
     const sel = store.selected;
     if (!sel) return;
     const before = sel.rotation;
-    void this.act("Working out which way is up", async () => {
+    void this.act("Asking the AI which way is up", async () => {
       const rec = await api.autoRotate(sel.id);
-      const how =
-        rec.rotationBy === "ai"
-          ? "the AI looked at the picture"
-          : "from the way the date stamp reads - right if the camera was held level";
-      store.toast(rec.rotation === before ? `Already the right way up (${how})` : `Turned to ${rec.rotation}\u00b0 - ${how}`);
+      store.toast(
+        rec.rotation === before ? "Already the right way up (the AI looked at the picture)" : `Turned to ${rec.rotation}\u00b0 - the AI looked at the picture`,
+      );
       return rec;
     });
   }
 
   private async autoRotateAll() {
     if (this.busy) return;
-    this.busy = "Turning every photo the right way up";
+    this.busy = "Asking the AI which way up every photo goes";
     try {
       const s = await api.autoRotateAll();
       const recs = await api.getRecords();
       recs.forEach((r) => store.upsert(r));
       const parts = [`Turned ${s.changed} photo${s.changed === 1 ? "" : "s"}`];
-      if (s.alreadyRight) parts.push(`${s.alreadyRight} already right`);
-      if (s.byAi) parts.push(`${s.byAi} decided by the AI`);
-      if (s.byStamp) parts.push(`${s.byStamp} from the date stamp alone (right if the camera was held level)`);
-      if (s.noStamp) parts.push(`${s.noStamp} had nothing to go by - turn those with R`);
-      if (s.aiOverruled) parts.push(`${s.aiOverruled} AI answers upside-down to the stamp were ignored`);
-      if (s.aiFailed) parts.push(`${s.aiFailed} times the AI could not answer`);
+      if (s.alreadyRight) parts.push(`${s.alreadyRight} already the right way up`);
+      if (s.unsure) parts.push(`${s.unsure} the AI was not sure about, left as they were - turn those with R`);
+      if (s.aiFailed) parts.push(`${s.aiFailed} the AI could not answer${s.firstError ? ` (${s.firstError})` : ""}, left as they were`);
+      if (s.notAsked) parts.push(`${s.notAsked} not asked because the AI call limit was reached`);
       store.toast(`${parts.join("; ")}. Photos you turned yourself were left alone.`);
     } catch (e) {
       store.fail(e);
@@ -616,7 +614,7 @@ export class ReviewPage extends LitElement {
       <div class="list-head">
         <div class="title-large">Review</div>
         <div class="body-medium muted">${store.count("check", "no_stamp", "error")} to check · ${store.count("ok", "confirmed")} dated</div>
-        <md-text-button class="rotate-all" ?disabled=${!!this.busy} @click=${() => this.autoRotateAll()}>
+        <md-text-button class="rotate-all" ?disabled=${!!this.busy} title="The AI looks at each picture and turns it the right way up. Needs an AI key; the date stamp cannot tell which way up a photo is." @click=${() => this.autoRotateAll()}>
           <md-icon slot="icon">screen_rotation</md-icon>Auto-rotate all
         </md-text-button>
         ${agreeing > 0
@@ -634,7 +632,7 @@ export class ReviewPage extends LitElement {
                 <md-switch ?selected=${s.neighbors} @change=${(e: Event) => this.setNeighbors((e.target as Switchy).selected)}></md-switch>
                 Use neighbouring photos
               </label>
-              <label class="sw body-small" title="Auto-rotate is the only feature that shows the AI the whole photo (a small copy). Off: it goes by the date stamp alone and only stamp close-ups ever leave this PC.">
+              <label class="sw body-small" title="Auto-rotate looks at the picture to see which way up it is, so it shows the AI a small copy of the whole photo - the only feature that does. Off: auto-rotate does nothing (the date stamp cannot tell which way up a photo is), and only stamp close-ups ever leave this PC.">
                 <md-switch ?selected=${s.ai.rotateWithAi} @change=${(e: Event) => this.setRotateAi((e.target as Switchy).selected)}></md-switch>
                 Auto-rotate may show the AI the whole photo
               </label>
@@ -693,7 +691,7 @@ export class ReviewPage extends LitElement {
           <md-text-button ?disabled=${!!this.busy} title="Read a brightened copy of the stamp box - for faint stamps the normal read can't see"
             @click=${() => void this.tryBrightened()}><md-icon slot="icon">light_mode</md-icon>Try brightened read</md-text-button>
           <span class="spacer"></span>
-          <md-icon-button title="Auto-rotate (O) - from the date stamp, or the AI if a key is set" ?disabled=${!!this.busy}
+          <md-icon-button title="Auto-rotate (O) - the AI looks at the picture and turns it the right way up (needs an AI key)" ?disabled=${!!this.busy}
             @click=${() => this.autoRotate()}><md-icon>screen_rotation</md-icon></md-icon-button>
           <md-icon-button title="Turn left (Shift+R)" @click=${() => this.rotate(-90)}><md-icon>rotate_left</md-icon></md-icon-button>
           <md-icon-button title="Turn right (R)" @click=${() => this.rotate(90)}><md-icon>rotate_right</md-icon></md-icon-button>
@@ -742,8 +740,8 @@ export class ReviewPage extends LitElement {
         </div>
         <stamp-panel .record=${sel} .views=${this.views} ?loading=${!this.views} @read-corner=${this.onCorner}></stamp-panel>
         <div class="keys">
-          <kbd>Enter</kbd> confirm · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>0-9</kbd> type a date · <kbd>Ctrl+B</kbd> same as before ·
-          <kbd>M</kbd> mark · <kbd>S</kbd> remember spot · <kbd>A</kbd> ask AI · <kbd>R</kbd> turn · <kbd>O</kbd> auto-rotate · <kbd>Del</kbd> no date
+          <kbd>Enter</kbd> confirm · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>0-9</kbd> type a date · <kbd>Ctrl+B</kbd> same as before · <kbd>Ctrl+Z</kbd> undo ·
+          <kbd>M</kbd> mark · <kbd>S</kbd> remember spot · <kbd>A</kbd> ask AI · <kbd>R</kbd> turn · <kbd>O</kbd> auto-rotate (AI) · <kbd>Del</kbd> no date
         </div>
       </div>
     </div>`;
